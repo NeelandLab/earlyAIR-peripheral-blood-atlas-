@@ -23,5 +23,8 @@ scRNA-seq data available at CELLxGENE: [To add link when available]
 
 04-T_NK_cells.Rmd
 
+### Olink proteomics
+olink.Rmd
+
 #
 Please cite our paper if you use our data and/or scripts in your research.
