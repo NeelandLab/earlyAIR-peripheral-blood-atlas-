@@ -1,5 +1,5 @@
 # earlyAIR PBMC atlas
-Repository for single-cell RNA sequencing and Olink proteomics data and analysis from peripheral blood samples collected from the earlyAIR study, featured in our paper:
+Repository for scRNA-seq and Olink proteomics data and analysis from the earlyAIR study, featured in our paper:
 
 [To add link when available]
 
