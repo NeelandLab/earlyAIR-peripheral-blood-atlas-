@@ -14,7 +14,7 @@ scRNA-seq data available at CELLxGENE: [To add link when available]
 
 02-integration.Rmd
 
-### Downstream
+### Annotation
 03-annotation.Rmd
 
 04-b_cells.Rmd
@@ -22,6 +22,9 @@ scRNA-seq data available at CELLxGENE: [To add link when available]
 04-innate_cells.Rmd
 
 04-T_NK_cells.Rmd
+
+### Downstream
+05-downstream_all_celltypes.Rmd
 
 ### Olink proteomics
 olink.Rmd
