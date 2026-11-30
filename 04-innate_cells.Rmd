@@ -1,0 +1,1468 @@
+---
+title: "Innate cells"
+author:
+  - name: Mei Du
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    code_folding: hide
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+library(cowplot)
+library(SingleR)
+library(celldex)
+library(dplyr)
+library(scater)
+library(RColorBrewer)
+library(janitor)
+library(tidyverse)
+library(scran)
+library(batchelor)
+library(patchwork)
+library(edgeR)
+library(limma)
+library(RUVSeq)
+library(Glimma)
+```
+
+# Load data
+
+We first load the data object generated in [Cell type annotation](annotation_no_LONZA.html)
+
+```{r, fig.width = 16, fig.cap = "Coarser (left) and finer (right) resolution cluster labels overlayed on the UMAP plot.", fig.height=8}
+sce <- readRDS("output/sce.innate.RDS")
+plotUMAP(sce, colour_by="subcluster_0.1",text_by="subcluster_0.1") + plotUMAP(sce, colour_by="subcluster_0.8",text_by="subcluster_0.8")
+```
+
+```{r, fig.width = 16,fig.height=8}
+plotUMAP(sce, colour_by="predicted.celltype.l2",text_by="subcluster_0.1") + plotUMAP(sce, colour_by="predicted.celltype.l2",text_by="subcluster_0.8") 
+```
+
+```{r, fig.width=16, fig.cap = "Breakdown of clusters by experimental factors.", fig.height=8}
+col.sample <- colorRampPalette(brewer.pal(11, "Paired"))(length(unique(sce$Sample)))
+names(col.sample) <- unique(sce$Sample)
+p1 <- ggcells(sce) +
+  geom_bar(
+    aes(x = subcluster_0.1, fill = Sample),
+    position = position_fill(reverse = TRUE)) +
+  scale_fill_manual(values = col.sample) +
+  coord_flip() +
+  ylab("Frequency") +
+  theme_cowplot(font_size = 10)
+p2 <- ggcells(sce) +
+  geom_bar(aes(x = subcluster_0.1, fill = subcluster_0.1)) +
+    scale_fill_brewer(palette="Set3") +
+  coord_flip() +
+  ylab("Number of cells") +
+  theme_cowplot(font_size = 12)
+
+col.subcluster <- colorRampPalette(brewer.pal(11, "Paired"))(length(unique(sce$subcluster_0.8)))
+names(col.subcluster) <- unique(sce$subcluster_0.8)
+p3 <- ggcells(sce) +
+  geom_bar(
+    aes(x = subcluster_0.8, fill = Sample),
+    position = position_fill(reverse = TRUE)) +
+  scale_fill_manual(values = col.sample) +
+  coord_flip() +
+  ylab("Frequency") +
+  theme_cowplot(font_size = 10)
+p4 <- ggcells(sce) +
+  geom_bar(aes(x = subcluster_0.8, fill = subcluster_0.8)) +
+    scale_fill_manual(values = col.subcluster) +
+  coord_flip() +
+  ylab("Number of cells") +
+  theme_cowplot(font_size = 12)
+plot_grid(p1, p2, p3, p4, nrow=2)
+```
+
+# Annotation
+
+## Cluster marker genes
+
+### Coarser {.tabset}
+
+```{r, fig.cap="Heatmap of marker genes that distinguish the clusters. Genes are the top 5 uniquely upregulated genes for each subcluster, obtained using the findMarkers function from the scran package with a t-test. The columns are ordered by subcluster and have been sampled so that each subcluster has a maximum of 100 cells. The heatmap colour scheme is based on a z-score distribution from -4 to 4, where the mean expression for each gene has been centered at zero."}
+cluster_markers <- findMarkers(sce, sce$subcluster_0.1, direction = "up", pval.type = "all")
+
+genes <- unlist(lapply(levels(sce$subcluster_0.1), function(x) {
+  rownames(head(cluster_markers[[x]], 5))
+}))
+plotHeatmap(
+  sce,
+  order_columns_by = c("subcluster_0.1", "predicted.celltype.l2"),
+  features = genes,
+  center = TRUE,
+  cluster_rows = FALSE,
+  zlim = c(-4, 4),
+  color = hcl.colors(101, "Blue-Red 3"),
+  fontsize = 5)
+```
+
+
+#### 1
+
+```{r}
+as.data.frame(cluster_markers[[1]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 2
+
+```{r}
+as.data.frame(cluster_markers[[2]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 3
+
+```{r}
+as.data.frame(cluster_markers[[3]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 4
+
+```{r}
+as.data.frame(cluster_markers[[4]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 5
+
+```{r}
+as.data.frame(cluster_markers[[5]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#
+
+We also look at the Azimuth cell type proportions.
+
+```{r}
+tabyl(
+  data.frame(cluster = sce$subcluster_0.1, label = sce$predicted.celltype.l2),
+  label,
+  cluster) %>%
+  adorn_totals("col") %>%
+  adorn_percentages("col") %>%
+  adorn_pct_formatting() %>%
+  adorn_ns() %>%
+  adorn_title() %>%
+  knitr::kable(caption = "Labels for cells in each cluster.")
+```
+
+Melanie has assigned the following labels:
+
+```{r}
+data.frame(cluster=1:5,annotation=c("Classical monocytes", "Platelets", "CD16+ monocytes", "cDC1 and cDC2", "Plasmacytoid DCs"),
+           key_marker_genes = c(
+             "IL1B, LYZ, S100A9, VCAN, S100A8, CD14",
+             "CAVIN2, GNG11, PPBP, NRGN, PF4, TUBB1, CLU, F13A1",
+             "FCGR3A, CORO1A, COTL1, FCER1G, AIF1, LST1",
+             "CLEC10A, FCER1A, CD1C, ENHO, NDRG2, CLEC9A, CADM1, IDO1, XCR1, CLNK",
+             "CLEC4C, LILRA4, UGCG, IL3RA, SERPIINF1, ITM2C, IRF7, PLD4, ITM2C, IRF8 "
+           )) %>%
+  knitr::kable()
+```
+
+We add these subcluster labels.
+
+```{r, fig.cap = "Cell type labels overlayed on the UMAP plot."}
+sce$celltype <- as.numeric(sce$subcluster_0.1)
+sce$celltype[sce$celltype == 1] <- "Classical monocytes"
+sce$celltype[sce$celltype == 2] <- "Platelets"
+sce$celltype[sce$celltype == 3] <- "CD16+ monocytes"
+sce$celltype[sce$celltype == 4] <- "cDC1 and cDC2"
+sce$celltype[sce$celltype == 5] <- "Plasmacytoid DCs"
+
+plotUMAP(sce, colour_by="celltype",text_by="subcluster_0.1")
+```
+
+
+### Finer {.tabset}
+
+```{r, fig.cap="Heatmap of marker genes that distinguish the clusters. Genes are the top 5 uniquely upregulated genes for each subcluster, obtained using the findMarkers function from the scran package with a t-test. The columns are ordered by subcluster and have been sampled so that each subcluster has a maximum of 100 cells. The heatmap colour scheme is based on a z-score distribution from -4 to 4, where the mean expression for each gene has been centered at zero."}
+cluster_markers <- findMarkers(sce, sce$subcluster_0.8, direction = "up", pval.type = "all")
+
+genes <- unlist(lapply(levels(sce$subcluster_0.8), function(x) {
+  rownames(head(cluster_markers[[x]], 5))
+}))
+plotHeatmap(
+  sce,
+  order_columns_by = c("subcluster_0.8", "predicted.celltype.l2"),
+  features = genes,
+  center = TRUE,
+  cluster_rows = FALSE,
+  zlim = c(-4, 4),
+  color = hcl.colors(101, "Blue-Red 3"),
+  fontsize = 5)
+```
+
+
+#### 1
+
+```{r}
+as.data.frame(cluster_markers[[1]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 2
+
+```{r}
+as.data.frame(cluster_markers[[2]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 3
+
+```{r}
+as.data.frame(cluster_markers[[3]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 4
+
+```{r}
+as.data.frame(cluster_markers[[4]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 5
+
+```{r}
+as.data.frame(cluster_markers[[5]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 6
+
+```{r}
+as.data.frame(cluster_markers[[6]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 7
+
+```{r}
+as.data.frame(cluster_markers[[7]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 8
+
+```{r}
+as.data.frame(cluster_markers[[8]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 9
+
+```{r}
+as.data.frame(cluster_markers[[9]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 10
+
+```{r}
+as.data.frame(cluster_markers[[10]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 11
+
+```{r}
+as.data.frame(cluster_markers[[11]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 12
+
+```{r}
+as.data.frame(cluster_markers[[12]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 13
+
+```{r}
+as.data.frame(cluster_markers[[13]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 14
+
+```{r}
+as.data.frame(cluster_markers[[14]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 15
+
+```{r}
+as.data.frame(cluster_markers[[15]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#
+
+We also look at the Azimuth cell type proportions.
+
+```{r}
+tabyl(
+  data.frame(cluster = sce$subcluster_0.8, label = sce$predicted.celltype.l2),
+  label,
+  cluster) %>%
+  adorn_totals("col") %>%
+  adorn_percentages("col") %>%
+  adorn_pct_formatting() %>%
+  adorn_ns() %>%
+  adorn_title() %>%
+  knitr::kable(caption = "Labels for cells in each cluster.")
+```
+
+```{r, include=FALSE}
+get_clusters <- function(sce, res) {
+  
+  for (resolution in res) {
+    clusters <- igraph::cluster_louvain(snn_gr, resolution = resolution)
+    cluster_col_name <- paste0("subcluster_", resolution)
+    sce[[cluster_col_name]] <- factor(clusters$membership)
+    
+    # Generate cluster colours
+    generate_colors <- function(n) {
+      if (n <= 20) {
+        return(scater:::.get_palette("tableau20")[1:n])
+        } else {
+          return(grDevices::colorRampPalette(RColorBrewer::brewer.pal(8, "Set3"))(n))
+        }
+      }
+    n_clusters <- length(levels(sce[[cluster_col_name]]))
+    cluster_colours <- setNames(
+      generate_colors(n_clusters),
+      levels(sce[[cluster_col_name]])
+    )
+    cluster_colours <- cluster_colours[!is.na(names(cluster_colours))]
+    colour_col_name <- paste0("cluster_colours_", resolution)
+    sce[[colour_col_name]] <- cluster_colours[sce[[cluster_col_name]]]
+  }
+  
+  return(sce)
+}
+```
+
+## Cluster refinement
+
+Based on Melanie's annotations:
+
+### Cluster 8
+
+Cluster 8 is suspected to be stressed cells.
+
+```{r, fig.cap = "Distribution of QC metrics for each cluster. Each point represents a cell.", fig.height=8}
+gridExtra::grid.arrange(
+  plotColData(sce, x="subcluster_0.8", y="sum", colour_by="subcluster_0.8") + scale_y_log10() + ggtitle("Total count") + theme(axis.text.x = element_text(angle=45, hjust=1), legend.position="none"),
+  plotColData(sce, x="subcluster_0.8", y="detected", colour_by="subcluster_0.8") + scale_y_log10() + ggtitle("Detected features") + theme(axis.text.x = element_text(angle=45, hjust=1), legend.position="none"),
+  plotColData(sce, x="subcluster_0.8", y="subsets_Mito_percent", colour_by="subcluster_0.8") + ggtitle("Mito percent") + theme(axis.text.x = element_text(angle=45, hjust=1), legend.position="none"),
+  ncol=1
+)
+```
+
+Given the high representation of mitochondrial genes among the cluster marker genes, lower UMI counts and number of genes detected, we can exclude this cluster from further analysis and re-process the data. This removes 699 cells.
+
+# Re-processing (2)
+
+```{r, include=FALSE}
+get_clusters <- function(sce, res) {
+  
+  for (resolution in res) {
+    clusters <- igraph::cluster_louvain(snn_gr, resolution = resolution)
+    cluster_col_name <- paste0("subcluster_", resolution)
+    sce[[cluster_col_name]] <- factor(clusters$membership)
+    
+    # Generate cluster colours
+    generate_colors <- function(n) {
+      if (n <= 20) {
+        return(scater:::.get_palette("tableau20")[1:n])
+        } else {
+          return(grDevices::colorRampPalette(RColorBrewer::brewer.pal(8, "Set3"))(n))
+        }
+      }
+    n_clusters <- length(levels(sce[[cluster_col_name]]))
+    cluster_colours <- setNames(
+      generate_colors(n_clusters),
+      levels(sce[[cluster_col_name]])
+    )
+    cluster_colours <- cluster_colours[!is.na(names(cluster_colours))]
+    colour_col_name <- paste0("cluster_colours_", resolution)
+    sce[[colour_col_name]] <- cluster_colours[sce[[cluster_col_name]]]
+  }
+  
+  return(sce)
+}
+```
+
+```{r,eval=FALSE}
+sce <- sce[,!sce$subcluster_0.8==8]
+
+mito_set <- rownames(sce)[which(rowData(sce)$Chr %in% c("MT","Mt"))]
+
+# Re-process                              
+set.seed(78986)
+dec <- modelGeneVar(sce, block=sce$batch)
+hvgs <- getTopHVGs(dec,var.threshold = 0)
+hvgs <- setdiff(hvgs, mito_set)
+hvgs <- head(hvgs, 5000) 
+saveRDS(hvgs, "output/hvgs.innate.RDS")
+
+# PCA
+sce <- denoisePCA(sce,technical=dec,subset.row=hvgs)
+
+# Data integration
+mnn_out <- fastMNN(
+  multiBatchNorm(sce, batch = sce$batch),
+  batch = sce$batch,
+  cos.norm = FALSE,
+  d = ncol(reducedDim(sce, "PCA")),
+  auto.merge = TRUE,
+  subset.row = hvgs,
+  correct.all = TRUE)
+reducedDim(sce, "corrected") <- reducedDim(mnn_out, "corrected")
+# reducedDim(sce, "reconstructed") <- assay(mnn_out, "reconstructed")
+
+# Compute UMAP coordinates for the MNN-corrected PCA
+sce <- runUMAP(sce, dimred = "corrected")
+
+# Re-do clustering
+snn_gr <- buildSNNGraph(sce, use.dimred = "corrected",BPPARAM=BiocParallel::MulticoreParam(8))
+sce <- get_clusters(sce, seq(0.1,0.9,by=0.1))
+
+saveRDS(sce, "output/sce.innate_v2.RDS")
+```
+
+```{r, fig.width = 16, fig.cap = "Cluster (left) and cell type (right) labels overlayed on the UMAP plot.", fig.height=8}
+sce <- readRDS("output/sce.innate_v2.RDS")
+plotUMAP(sce, colour_by="subcluster_0.7",text_by="subcluster_0.7") + plotUMAP(sce, colour_by="predicted.celltype.l2",text_by="subcluster_0.7")
+```
+
+```{r, fig.width=16, fig.cap = "Breakdown of clusters by experimental factors."}
+col.sample <- colorRampPalette(brewer.pal(11, "Paired"))(length(unique(sce$Sample)))
+names(col.sample) <- unique(sce$Sample)
+col.subcluster <- colorRampPalette(brewer.pal(11, "Paired"))(length(unique(sce$subcluster_0.7)))
+names(col.subcluster) <- unique(sce$subcluster_0.7)
+p3 <- ggcells(sce) +
+  geom_bar(
+    aes(x = subcluster_0.7, fill = Sample),
+    position = position_fill(reverse = TRUE)) +
+  scale_fill_manual(values = col.sample) +
+  coord_flip() +
+  ylab("Frequency") +
+  theme_cowplot(font_size = 10)
+p4 <- ggcells(sce) +
+  geom_bar(aes(x = subcluster_0.7, fill = subcluster_0.7)) +
+    scale_fill_manual(values = col.subcluster) +
+  coord_flip() +
+  ylab("Number of cells") +
+  theme_cowplot(font_size = 12)
+plot_grid(p3, p4, nrow=1)
+```
+
+# Annotation (2)
+
+## Cluster marker genes {.tabset}
+
+```{r, fig.cap="Heatmap of marker genes that distinguish the clusters. Genes are the top 5 uniquely upregulated genes for each subcluster, obtained using the findMarkers function from the scran package with a t-test. The columns are ordered by subcluster and have been sampled so that each subcluster has a maximum of 100 cells. The heatmap colour scheme is based on a z-score distribution from -4 to 4, where the mean expression for each gene has been centered at zero."}
+cluster_markers <- findMarkers(sce, sce$subcluster_0.7, direction = "up", pval.type = "all")
+
+genes <- unlist(lapply(levels(sce$subcluster_0.7), function(x) {
+  rownames(head(cluster_markers[[x]], 5))
+}))
+plotHeatmap(
+  sce,
+  order_columns_by = c("subcluster_0.7", "predicted.celltype.l2"),
+  features = genes,
+  center = TRUE,
+  cluster_rows = FALSE,
+  zlim = c(-4, 4),
+  color = hcl.colors(101, "Blue-Red 3"),
+  fontsize = 5)
+```
+
+
+### 1
+
+```{r}
+as.data.frame(cluster_markers[[1]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### 2
+
+```{r}
+as.data.frame(cluster_markers[[2]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### 3
+
+```{r}
+as.data.frame(cluster_markers[[3]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### 4
+
+```{r}
+as.data.frame(cluster_markers[[4]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### 5
+
+```{r}
+as.data.frame(cluster_markers[[5]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### 6
+
+```{r}
+as.data.frame(cluster_markers[[6]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### 7
+
+```{r}
+as.data.frame(cluster_markers[[7]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### 8
+
+```{r}
+as.data.frame(cluster_markers[[8]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### 9
+
+```{r}
+as.data.frame(cluster_markers[[9]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### 10
+
+```{r}
+as.data.frame(cluster_markers[[10]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### 11
+
+```{r}
+as.data.frame(cluster_markers[[11]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### 12
+
+```{r}
+as.data.frame(cluster_markers[[12]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### 13
+
+```{r}
+as.data.frame(cluster_markers[[13]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#
+
+We also look at the Azimuth cell type proportions.
+
+```{r}
+tabyl(
+  data.frame(cluster = sce$subcluster_0.7, label = sce$predicted.celltype.l2),
+  label,
+  cluster) %>%
+  adorn_totals("col") %>%
+  adorn_percentages("col") %>%
+  adorn_pct_formatting() %>%
+  adorn_ns() %>%
+  adorn_title() %>%
+  knitr::kable(caption = "Labels for cells in each cluster.")
+```
+
+## Cluster refinement
+
+### Cluster 8 {.tabset}
+
+We sub-cluster to try and separate the two cDC populations.
+
+```{r, include=FALSE}
+get_clusters <- function(sce, res) {
+  
+  for (resolution in res) {
+    clusters <- igraph::cluster_louvain(snn_gr, resolution = resolution)
+    cluster_col_name <- paste0("subcluster_", resolution)
+    sce[[cluster_col_name]] <- factor(clusters$membership)
+    
+    # Generate cluster colours
+    generate_colors <- function(n) {
+      if (n <= 20) {
+        return(scater:::.get_palette("tableau20")[1:n])
+        } else {
+          return(grDevices::colorRampPalette(RColorBrewer::brewer.pal(8, "Set3"))(n))
+        }
+      }
+    n_clusters <- length(levels(sce[[cluster_col_name]]))
+    cluster_colours <- setNames(
+      generate_colors(n_clusters),
+      levels(sce[[cluster_col_name]])
+    )
+    cluster_colours <- cluster_colours[!is.na(names(cluster_colours))]
+    colour_col_name <- paste0("cluster_colours_", resolution)
+    sce[[colour_col_name]] <- cluster_colours[sce[[cluster_col_name]]]
+  }
+  
+  return(sce)
+}
+```
+
+```{r}
+sce.8 <- sce[,sce$subcluster_0.7 == 8]
+
+mito_set <- rownames(sce.8)[which(rowData(sce.8)$Chr %in% c("MT","Mt"))]
+
+# Re-process                              
+set.seed(78981)
+dec <- modelGeneVar(sce.8, block=sce.8$batch)
+hvgs <- getTopHVGs(dec,var.threshold = 0)
+hvgs <- setdiff(hvgs, mito_set)
+hvgs <- head(hvgs, 5000) 
+
+# PCA
+sce.8 <- denoisePCA(sce.8,technical=dec,subset.row=hvgs)
+
+# Data integration
+mnn_out <- fastMNN(
+  multiBatchNorm(sce.8, batch = sce.8$batch),
+  batch = sce.8$batch,
+  cos.norm = FALSE,
+  d = ncol(reducedDim(sce.8, "PCA")),
+  auto.merge = TRUE,
+  subset.row = hvgs,
+  correct.all = TRUE)
+reducedDim(sce.8, "corrected") <- reducedDim(mnn_out, "corrected")
+# reducedDim(sce.8, "reconstructed") <- assay(mnn_out, "reconstructed")
+
+# Compute UMAP coordinates for the MNN-corrected PCA
+sce.8 <- runUMAP(sce.8, dimred = "corrected")
+
+# Re-do clustering
+snn_gr <- buildSNNGraph(sce.8, use.dimred = "corrected",BPPARAM=BiocParallel::MulticoreParam(8))
+sce.8 <- get_clusters(sce.8, seq(0.1,0.9,by=0.1))
+```
+
+```{r, fig.width = 16, fig.cap = "Cluster (left) and cell type (right) labels overlayed on the UMAP plot.", fig.height=8}
+plotUMAP(sce.8, colour_by="subcluster_0.4",text_by="subcluster_0.4") + plotUMAP(sce.8, colour_by="predicted.celltype.l2",text_by="subcluster_0.4")
+```
+
+We also look at the Azimuth cell type proportions. 
+
+```{r}
+tabyl(
+  data.frame(cluster = sce.8$subcluster_0.4, label = sce.8$predicted.celltype.l2),
+  label,
+  cluster) %>%
+  adorn_totals("col") %>%
+  adorn_percentages("col") %>%
+  adorn_pct_formatting() %>%
+  adorn_ns() %>%
+  adorn_title() %>%
+  knitr::kable(caption = "Labels for cells in each cluster.")
+```
+
+The clusters are quite clear. We verify by examining the cluster marker genes.
+
+```{r, fig.cap="Heatmap of marker genes that distinguish the clusters. Genes are the top 5 uniquely upregulated genes for each subcluster, obtained using the findMarkers function from the scran package with a t-test. The columns are ordered by subcluster and have been sampled so that each subcluster has a maximum of 100 cells. The heatmap colour scheme is based on a z-score distribution from -4 to 4, where the mean expression for each gene has been centered at zero."}
+cluster_markers <- findMarkers(sce.8, sce.8$subcluster_0.4, direction = "up", pval.type = "all")
+
+genes <- unlist(lapply(levels(sce.8$subcluster_0.4), function(x) {
+  rownames(head(cluster_markers[[x]], 5))
+}))
+plotHeatmap(
+  sce.8,
+  order_columns_by = c("subcluster_0.4", "predicted.celltype.l2"),
+  features = genes,
+  center = TRUE,
+  cluster_rows = FALSE,
+  zlim = c(-4, 4),
+  color = hcl.colors(101, "Blue-Red 3"),
+  fontsize = 5)
+```
+
+
+#### 1
+
+```{r}
+as.data.frame(cluster_markers[[1]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 2
+
+```{r}
+as.data.frame(cluster_markers[[2]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 3
+
+We further sub-cluster 3.
+
+```{r}
+sce.8_3 <- sce.8[,sce.8$subcluster_0.4 == 3]
+
+mito_set <- rownames(sce.8_3)[which(rowData(sce.8_3)$Chr %in% c("MT","Mt"))]
+
+# Re-process                              
+set.seed(78985)
+dec <- modelGeneVar(sce.8_3, block=sce.8_3$batch)
+hvgs <- getTopHVGs(dec,var.threshold = 0)
+hvgs <- setdiff(hvgs, mito_set)
+hvgs <- head(hvgs, 5000) 
+
+# PCA
+sce.8_3 <- denoisePCA(sce.8_3,technical=dec,subset.row=hvgs)
+
+# Data integration
+mnn_out <- fastMNN(
+  multiBatchNorm(sce.8_3, batch = sce.8_3$batch),
+  batch = sce.8_3$batch,
+  cos.norm = FALSE,
+  d = ncol(reducedDim(sce.8_3, "PCA")),
+  auto.merge = TRUE,
+  subset.row = hvgs,
+  correct.all = TRUE)
+reducedDim(sce.8_3, "corrected") <- reducedDim(mnn_out, "corrected")
+# reducedDim(sce.8_3, "reconstructed") <- assay(mnn_out, "reconstructed")
+
+# Compute UMAP coordinates for the MNN-corrected PCA
+sce.8_3 <- runUMAP(sce.8_3, dimred = "corrected")
+
+# Re-do clustering
+snn_gr <- buildSNNGraph(sce.8_3, use.dimred = "corrected",BPPARAM=BiocParallel::MulticoreParam(8))
+sce.8_3 <- get_clusters(sce.8_3, seq(0.1,1.5,by=0.1))
+```
+
+```{r, fig.width = 16, fig.cap = "Cluster (left) and cell type (right) labels overlayed on the UMAP plot.", fig.height=8}
+plotUMAP(sce.8_3, colour_by="subcluster_0.5",text_by="subcluster_0.5") + plotUMAP(sce.8_3, colour_by="predicted.celltype.l2",text_by="subcluster_0.5")
+```
+
+We also look at the Azimuth cell type proportions.
+
+```{r}
+tabyl(
+  data.frame(cluster = sce.8_3$subcluster_0.5, label = sce.8_3$predicted.celltype.l2),
+  label,
+  cluster) %>%
+  adorn_totals("col") %>%
+  adorn_percentages("col") %>%
+  adorn_pct_formatting() %>%
+  adorn_ns() %>%
+  adorn_title() %>%
+  knitr::kable(caption = "Labels for cells in each cluster.")
+```
+
+```{r, fig.cap="Heatmap of marker genes that distinguish the clusters. Genes are the top 5 uniquely upregulated genes for each subcluster, obtained using the findMarkers function from the scran package with a t-test. The columns are ordered by subcluster and have been sampled so that each subcluster has a maximum of 100 cells. The heatmap colour scheme is based on a z-score distribution from -4 to 4, where the mean expression for each gene has been centered at zero."}
+cluster_markers.8_3 <- findMarkers(sce.8_3, sce.8_3$subcluster_0.5, direction = "up", pval.type = "all")
+
+genes <- unlist(lapply(levels(sce.8_3$subcluster_0.5), function(x) {
+  rownames(head(cluster_markers.8_3[[x]], 5))
+}))
+plotHeatmap(
+  sce.8_3,
+  order_columns_by = c("subcluster_0.5", "predicted.celltype.l2"),
+  features = genes,
+  center = TRUE,
+  cluster_rows = FALSE,
+  zlim = c(-4, 4),
+  color = hcl.colors(101, "Blue-Red 3"),
+  fontsize = 5)
+```
+
+#### 4
+
+```{r}
+as.data.frame(cluster_markers[[4]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 5
+
+```{r}
+as.data.frame(cluster_markers[[5]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 6
+
+```{r}
+as.data.frame(cluster_markers[[6]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 7
+
+```{r}
+as.data.frame(cluster_markers[[7]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 8
+
+```{r}
+as.data.frame(cluster_markers[[8]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### Cluster 1 {.tabset}
+
+We sub-cluster to try and separate the two monocyte populations.
+
+```{r}
+sce.1 <- sce[,sce$subcluster_0.7 == 1]
+
+mito_set <- rownames(sce.1)[which(rowData(sce.1)$Chr %in% c("MT","Mt"))]
+
+# Re-process                              
+set.seed(78985)
+dec <- modelGeneVar(sce.1, block=sce.1$batch)
+hvgs <- getTopHVGs(dec,var.threshold = 0)
+hvgs <- setdiff(hvgs, mito_set)
+hvgs <- head(hvgs, 5000) 
+
+# PCA
+sce.1 <- denoisePCA(sce.1,technical=dec,subset.row=hvgs)
+
+# Data integration
+mnn_out <- fastMNN(
+  multiBatchNorm(sce.1, batch = sce.1$batch),
+  batch = sce.1$batch,
+  cos.norm = FALSE,
+  d = ncol(reducedDim(sce.1, "PCA")),
+  auto.merge = TRUE,
+  subset.row = hvgs,
+  correct.all = TRUE)
+reducedDim(sce.1, "corrected") <- reducedDim(mnn_out, "corrected")
+# reducedDim(sce.1, "reconstructed") <- assay(mnn_out, "reconstructed")
+
+# Compute UMAP coordinates for the MNN-corrected PCA
+sce.1 <- runUMAP(sce.1, dimred = "corrected")
+
+# Re-do clustering
+snn_gr <- buildSNNGraph(sce.1, use.dimred = "corrected",BPPARAM=BiocParallel::MulticoreParam(8))
+sce.1 <- get_clusters(sce.1, seq(0.1,1.5,by=0.1))
+```
+
+```{r, fig.width = 16, fig.cap = "Cluster (left) and cell type (right) labels overlayed on the UMAP plot.", fig.height=8}
+plotUMAP(sce.1, colour_by="subcluster_0.2",text_by="subcluster_0.2") + plotUMAP(sce.1, colour_by="predicted.celltype.l2",text_by="subcluster_0.2")
+```
+
+We also look at the Azimuth cell type proportions. 
+
+```{r}
+tabyl(
+  data.frame(cluster = sce.1$subcluster_0.2, label = sce.1$predicted.celltype.l2),
+  label,
+  cluster) %>%
+  adorn_totals("col") %>%
+  adorn_percentages("col") %>%
+  adorn_pct_formatting() %>%
+  adorn_ns() %>%
+  adorn_title() %>%
+  knitr::kable(caption = "Labels for cells in each cluster.")
+```
+
+
+```{r, fig.cap="Heatmap of marker genes that distinguish the clusters. Genes are the top 5 uniquely upregulated genes for each subcluster, obtained using the findMarkers function from the scran package with a t-test. The columns are ordered by subcluster and have been sampled so that each subcluster has a maximum of 100 cells. The heatmap colour scheme is based on a z-score distribution from -4 to 4, where the mean expression for each gene has been centered at zero."}
+cluster_markers <- findMarkers(sce.1, sce.1$subcluster_0.2, direction = "up", pval.type = "all")
+
+genes <- unlist(lapply(levels(sce.8$subcluster_0.2), function(x) {
+  rownames(head(cluster_markers[[x]], 5))
+}))
+plotHeatmap(
+  sce.1,
+  order_columns_by = c("subcluster_0.2", "predicted.celltype.l2"),
+  features = genes,
+  center = TRUE,
+  cluster_rows = FALSE,
+  zlim = c(-4, 4),
+  color = hcl.colors(101, "Blue-Red 3"),
+  fontsize = 5)
+```
+
+#### 1
+
+```{r}
+as.data.frame(cluster_markers[[1]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 2
+
+```{r}
+as.data.frame(cluster_markers[[1]])[1:1000,] %>%
+  DT::datatable(.,
+                caption = "Top 1000 cluster marker genes",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+#### 3
+
+We further sub-cluster 3
+
+```{r}
+sce.1_3 <- sce.1[,sce.1$subcluster_0.2 == 3]
+
+mito_set <- rownames(sce.1_3)[which(rowData(sce.1_3)$Chr %in% c("MT","Mt"))]
+
+# Re-process                              
+set.seed(78985)
+dec <- modelGeneVar(sce.1_3, block=sce.1_3$batch)
+hvgs <- getTopHVGs(dec,var.threshold = 0)
+hvgs <- setdiff(hvgs, mito_set)
+hvgs <- head(hvgs, 5000) 
+
+# PCA
+sce.1_3 <- denoisePCA(sce.1_3,technical=dec,subset.row=hvgs)
+
+# Data integration
+mnn_out <- fastMNN(
+  multiBatchNorm(sce.1_3, batch = sce.1_3$batch),
+  batch = sce.1_3$batch,
+  cos.norm = FALSE,
+  d = ncol(reducedDim(sce.1_3, "PCA")),
+  auto.merge = TRUE,
+  subset.row = hvgs,
+  correct.all = TRUE)
+reducedDim(sce.1_3, "corrected") <- reducedDim(mnn_out, "corrected")
+# reducedDim(sce.1_3, "reconstructed") <- assay(mnn_out, "reconstructed")
+
+# Compute UMAP coordinates for the MNN-corrected PCA
+sce.1_3 <- runUMAP(sce.1_3, dimred = "corrected")
+
+# Re-do clustering
+snn_gr <- buildSNNGraph(sce.1_3, use.dimred = "corrected",BPPARAM=BiocParallel::MulticoreParam(8))
+sce.1_3 <- get_clusters(sce.1_3, seq(0.1,1.5,by=0.1))
+```
+
+```{r, fig.width = 16, fig.cap = "Cluster (left) and cell type (right) labels overlayed on the UMAP plot.", fig.height=8}
+plotUMAP(sce.1_3, colour_by="subcluster_0.2",text_by="subcluster_0.2") + plotUMAP(sce.1_3, colour_by="predicted.celltype.l2",text_by="subcluster_0.2")
+```
+
+We also look at the Azimuth cell type proportions. 
+
+```{r}
+tabyl(
+  data.frame(cluster = sce.1_3$subcluster_0.2, label = sce.1_3$predicted.celltype.l2),
+  label,
+  cluster) %>%
+  adorn_totals("col") %>%
+  adorn_percentages("col") %>%
+  adorn_pct_formatting() %>%
+  adorn_ns() %>%
+  adorn_title() %>%
+  knitr::kable(caption = "Labels for cells in each cluster.")
+```
+
+
+### Re-assignment
+
+We integrate all the sub-cluster labels into the full object. 
+
+```{r, eval=FALSE}
+subcluster <- as.numeric(sce$subcluster_0.7)
+
+subcluster_1 <- as.numeric(sce.1$subcluster_0.2)
+subcluster_1_3 <- as.numeric(sce.1_3$subcluster_0.2)
+subcluster_1_3[subcluster_1_3==2] <- 4 # CD14
+subcluster_1[subcluster_1 == 3] <- subcluster_1_3
+subcluster_1[subcluster_1 %in% c(2,4)] <- 4 # CD14
+subcluster[subcluster == 1] <- subcluster_1
+
+subcluster_8 <- as.numeric(sce.8$subcluster_0.4)
+subcluster_8_3 <- as.numeric(sce.8_3$subcluster_0.5)
+subcluster_8_3[subcluster_8_3 == 1] <- 6 # CD14
+subcluster_8_3[subcluster_8_3 == 2] <- 2 # cDC2
+subcluster_8[subcluster_8 == 3] <- subcluster_8_3
+subcluster_8[subcluster_8 %in% c(1,2,4,8)] <- 8 # cDC2
+subcluster_8[subcluster_8 ==5] <- 14 # cDC1
+subcluster_8[subcluster_8 ==7] <- 15 # ASDC
+subcluster[subcluster == 8] <- subcluster_8
+
+subcluster[subcluster %in% c(1,3)] <- 1 # CD16
+subcluster[subcluster %in% c(4,5,6,7,9,12,13)] <- 3 # CD14
+subcluster[subcluster == 8] <- 4 # cDC2
+subcluster[subcluster == 10] <- 5 # pDC
+subcluster[subcluster == 14] <- 6 # cDC1
+subcluster[subcluster == 15] <- 7 # ASDC
+subcluster[subcluster == 11] <- 8 # HSPC
+
+sce$subcluster_final <- subcluster
+sce$celltype <- subcluster
+sce$celltype[sce$celltype == 1] <- "CD16+ monocytes"
+sce$celltype[sce$celltype == 2] <- "Platelets"
+sce$celltype[sce$celltype == 3] <- "CD14+ monocytes"
+sce$celltype[sce$celltype == 4] <- "cDC2"
+sce$celltype[sce$celltype == 5] <- "pDC"
+sce$celltype[sce$celltype == 6] <- "cDC1"
+sce$celltype[sce$celltype == 7] <- "ASDC"
+sce$celltype[sce$celltype == 8] <- "HSPC"
+
+saveRDS(sce,"output/sce.innate_v2.RDS")
+```
+
+# Final annotation
+
+```{r, fig.cap = "Cluster and cell type labels overlayed on the UMAP plot."}
+sce <- readRDS("output/sce.innate_v2.RDS")
+plotUMAP(sce, colour_by="celltype",text_by="subcluster_final")
+```
+
+The final annotations:
+
+```{r}
+data.frame(cluster=1:8,annotation=c("CD16+ monocytes", "Platelets", "CD14+ monocytes", "cDC2", "pDC", "cDC1","ASDC", "HSPC")) %>%
+  knitr::kable()
+```
+

@@ -1,0 +1,867 @@
+---
+title: "Olink data analysis"
+author:
+  - name: Mei Du
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    code_folding: hide
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+library(tidyverse)
+library(readxl)
+library(OlinkAnalyze)
+library(lme4)
+library(limma)
+library(edgeR)
+library(Glimma)
+```
+
+# EDA
+Data exploration using Olink's R package [`OlinkAnalyze`](https://cran.rstudio.com/web/packages/OlinkAnalyze/vignettes/OlinkAnalyze-Vignette.html).
+
+
+## Protein abundance
+
+We check if NPX values are >= the Limit of Detection (LOD) in at least 50% of samples, for each protein. We use Fixed LOD values downloaded from Olink to integrate with the NPX data.
+
+```{r}
+prot <- do.call(rbind, lapply(list.files("/group/tran3/mdu/projects/earlyFLARE/data/", "X201", full.names = TRUE), read.csv))
+prot <- as_tibble(prot[str_detect(prot$SampleID, "eAIR.*plasma"),])
+```
+
+```{r}
+metadata <- read_xlsx("/group/tran3/mdu/projects/earlyFLARE/data/o-link basic metadata eFLARE 05.06.2026.xlsx")
+metadata <- metadata[str_detect(metadata$`Record ID`,"eAIR"),]
+metadata$`Clinical category`[metadata$`Clinical category` == "TRUE"] <- "control"
+metadata$Age <- as.numeric(metadata$Age)
+lod <- olink_lod(prot, lod_file_path = "/group/tran3/mdu/projects/BREATH/data/Reveal Fixed LOD - csv file.csv", lod_method = "FixedLOD")
+
+lod$SampleID <- str_remove(lod$SampleID,"_.*")
+
+metadata_sc <- read_xlsx("data/earlyAIR_accelerator_award_metadata 2.xlsx")
+metadata <- metadata[metadata$`Record ID` %in% metadata_sc$ID[metadata_sc$ID %in% metadata$`Record ID`],]
+prot <- prot[str_remove(prot$SampleID, "_.*") %in% metadata$`Record ID`,]
+```
+
+```{r, message=TRUE}
+lod <- clean_npx(lod)
+prot_wide <- lod[,c("SampleID","UniProt","NPX","LOD")] %>% pivot_wider(names_from=SampleID, values_from=NPX)
+
+abun <- cbind(prot_wide[,1:2],prot_wide[,3:ncol(prot_wide)] < prot_wide$LOD)
+```
+
+Some LOD values were not calculated from the reference. ~7% of proteins < LOD for at least 50% of samples, but Olink people [recommend to keep such proteins anyway](https://github.com/Olink-Proteomics/OlinkRPackage/issues/106).
+
+```{r}
+table(rowSums(abun[,3:ncol(abun)]) > length(unique(lod$SampleID))/2)
+```
+
+
+```{r, fig.width=14}
+data <- left_join(lod, metadata, join_by("SampleID" == "Record ID"))
+
+boxplot(data = data, NPX ~ SampleID, data[,"NPX"],las = 2)
+```
+
+
+### PCA {.tabset}
+
+#### Plate
+```{r}
+data$Plate <- factor(data$Plate)
+olink_pca_plot(data, color_g = "Plate")
+```
+
+#### Sex
+```{r}
+olink_pca_plot(data, color_g = "Sex")
+```
+
+#### Age 
+```{r}
+data$Age_rounded <- factor(round(as.numeric(data$Age)))
+olink_pca_plot(data, color_g = "Age_rounded")
+```
+
+# DE 
+
+We first apply median re-centreing.
+```{r}
+# median re-centreing for consistency
+data$NPX <- data$NPX - ave(data$NPX, data$Plate, FUN = median)
+```
+
+```{r}
+prot_wide <- data[,c(1,8,14)] %>% pivot_wider(names_from=SampleID, values_from=NPX)
+prot_wide <- column_to_rownames(prot_wide,"Assay") %>% as.data.frame()
+
+meta <- metadata[str_detect(metadata$`Sample type (O-link reveal)`,"Plasma"),]
+meta <- meta[meta$`Record ID` %in% colnames(prot_wide),]
+meta$Disease = ifelse(meta$`Clinical category` == "control", "control", "disease")
+DT::datatable(meta[,c(1,3,5:10,15,ncol(meta))])
+meta$Age_rounded <- as.factor(round(meta$Age))
+```
+
+Testing age effect with `limma`. Adjusting for covariates sex and batch, no random effects. 
+
+```{r}
+# make metadata and data sample order the same
+prot_wide <- prot_wide[,meta$`Record ID`]
+
+# set up design
+design <- model.matrix(~0 + as.numeric(meta$Age) + as.factor(meta$Sex) + as.factor(meta$Plate))
+colnames(design) <- c("age","female","male","plate2","plate3")
+
+# model
+fit <- lmFit(prot_wide, design)
+efit_all <- eBayes(fit,robust=TRUE)
+```
+
+Summary of results.
+```{r}
+topTable(efit_all, coef=1, n = 50, confint=TRUE)
+summary(decideTests(efit_all))[,"age"]
+```
+
+Interactive volcano plot - using rounded age factors for visualisation only
+```{r}
+glimmaVolcano(efit_all, 
+              geneid = rownames(prot_wide), 
+              genes = data.frame(Symbol = rownames(prot_wide)), 
+              counts = prot_wide, 
+              group = meta$Age_rounded,
+              transform.counts = "none",
+              launch=FALSE
+)
+```
+
+
+```{r}
+topTable(efit_all,coef=1, n=Inf) %>%
+ DT::datatable(.,
+                caption = "DEG",
+              extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=10, 
+                             lengthMenu=c(3,5,10)))
+```
+
+# Pathway analysis {.tabset}
+
+## ORA
+### Reactome
+
+```{r,message=FALSE}
+# ORA approach adapted from https://www.ziemann-lab.net/public/enrichment_recipe/example.html#Enrichment_using_over-representation_test
+library(clusterProfiler)  
+library(gprofiler2)
+
+list2df <- function(inputList) {
+  ldf <- lapply(seq_len(length(inputList)), function(i) {
+    data.frame(categoryID=rep(names(inputList[i]),
+                              length(inputList[[i]])),
+               Gene=inputList[[i]])
+    })
+  do.call('rbind', ldf)
+}
+
+# pathway database
+geneset <- read.gmt("/group/tran3/mdu/projects/vanbergen/TRAPPC4/data/ReactomePathways.gmt")
+
+ora <- function(n,bg,def,geneset) {
+  ora <- as.data.frame(enricher(gene = def,
+  universe = bg,  maxGSSize = 50000, TERM2GENE = geneset,
+  pAdjustMethod="none",  pvalueCutoff = 1, qvalueCutoff = 1  ))
+  ora <- subset(ora,p.adjust<0.05)
+  gr <- as.numeric(sapply(strsplit(ora$GeneRatio,"/"),"[[",1)) /
+    as.numeric(sapply(strsplit(ora$GeneRatio,"/"),"[[",2))
+  br <- as.numeric(sapply(strsplit(ora$BgRatio,"/"),"[[",1)) /
+  as.numeric(sapply(strsplit(ora$BgRatio,"/"),"[[",2))
+
+  ora$es <- gr/br
+  ora <- ora[order(-ora$es),]
+  ora$Description=NULL
+  return(ora)
+}
+
+get_pathways <- function(efit, coef, n) {
+  # separate gene sets
+  genes <- topTable(efit,coef=coef, n=Inf)
+  defup <- rownames(subset(genes,adj.P.Val<0.05 & logFC>0))
+  defdn <- rownames(subset(genes,adj.P.Val<0.05 & logFC<0))
+  bg <- rownames(genes)
+  
+  # adding all detected genes to the background
+  bgdf <- data.frame("background",bg)
+  colnames(bgdf) <- c("term","gene")
+  geneset2 <- rbind(geneset,bgdf)
+  
+  ora_up <- ora(n,bg,defup, geneset2)
+  ora_dn <- ora(n,bg,defdn, geneset2)
+  
+  topup <- rev(head(ora_up[,"es"],n))
+  names(topup) <- rev(head(ora_up[,"ID"],n))
+  topdn <- rev(head(ora_dn[,"es"],n))
+  names(topdn) <- rev(head(ora_dn[,"ID"],n))
+
+  return(list(ora_up=ora_up, ora_dn=ora_dn, topup=topup, topdn=topdn))
+}
+
+geneset_up <- function(pathways,n_pw) {
+  geneset_up <- str_split(pathways$ora_up[1:n_pw,"geneID"], "/",n=Inf)
+  names(geneset_up) <- rownames(pathways$ora_up)[1:n_pw]
+  geneset_up <- list2df(geneset_up)
+  geneset_up$es <- rep(pathways$ora_up$es[1:n_pw],times=as.numeric(table(factor(geneset_up$categoryID, levels=unique(geneset_up$categoryID)))))
+}
+
+geneset_dn <- function(pathways,n_pw) {
+  geneset_dn <- str_split(pathways$ora_dn[1:n_pw,"geneID"], "/",n=Inf)
+  names(geneset_dn) <- rownames(pathways$ora_dn)[1:n_pw]
+  geneset_dn <- list2df(geneset_dn)
+  geneset_dn$es <- rep(pathways$ora_dn$es[1:n_pw],times=as.numeric(table(factor(geneset_dn$categoryID, levels=unique(geneset_dn$categoryID)))))
+}
+
+es_barplot <- function(pathways) {
+  par(mar=c(5,20,5,1))
+  cols <- c(rep("blue",length(pathways$topdn)),rep("red",length(pathways$topup)))
+  
+  barplot(c(pathways$topdn, pathways$topup),
+          horiz=TRUE,las=1,cex.names=0.65,col=cols,
+          main="Top DE Reactomes",
+          xlab="Enrichment Score",
+          cex.main=0.9)
+}
+```
+
+```{r}
+pathways <- get_pathways(efit_all, 1, 20)
+es_barplot(pathways)
+```
+
+```{r}
+pathways$ora_up %>%
+  DT::datatable(., rownames = FALSE, caption="Over-represented pathways in upregulated genes ",
+            extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=5, 
+                             lengthMenu=c(3,5,10)))
+```
+
+```{r}
+pathways$ora_dn %>%
+  DT::datatable(., rownames = FALSE, caption="Over-represented pathways in dnregulated genes ",
+            extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=5, 
+                             lengthMenu=c(3,5,10)))
+```
+
+### MSigDB
+
+No results
+
+### WikiPathways
+
+```{r}
+# https://yulab-smu.top/biomedical-knowledge-mining-book/023-wikipathways.html
+geneset <- read.gmt("/group/tran3/mdu/projects/healthNuts/healthNuts/data/wikipathways-20251110-gmt-Homo_sapiens.gmt")
+
+# convert to gene symbols to match with data
+wiki_genes <- bitr(geneset$gene, fromType="ENTREZID",toType="SYMBOL",OrgDb="org.Hs.eg.db")
+geneset <- left_join(geneset,wiki_genes, by = join_by("gene"=="ENTREZID"))[,c(1,3)]
+colnames(geneset)[2] <- "gene"
+
+geneset$term <- str_replace(geneset$term, "%WikiPathways_20251110%WP[0-9]*%Homo sapiens","")
+```
+
+```{r}
+pathways <- get_pathways(efit_all, 1, 20)
+es_barplot(pathways)
+```
+
+```{r}
+pathways$ora_up %>%
+  DT::datatable(., rownames = FALSE, caption="Over-represented pathways in upregulated genes ",
+            extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=5, 
+                             lengthMenu=c(3,5,10)))
+```
+
+```{r}
+pathways$ora_dn %>%
+  DT::datatable(., rownames = FALSE, caption="Over-represented pathways in dnregulated genes ",
+            extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=5, 
+                             lengthMenu=c(3,5,10)))
+```
+
+
+
+### KEGG
+
+```{r}
+# get kegg paths and used entrez ids to map to pathway names
+library(KEGGREST)
+kegg <- keggLink("pathway","hsa")
+geneset <- data.frame(
+  entrez = str_remove(names(kegg), "hsa:"),
+  path_id = str_remove(kegg, "path:")
+)
+symbol <- bitr(geneset$entrez, fromType="ENTREZID",
+               toType="SYMBOL", OrgDb="org.Hs.eg.db")
+path_names <- keggList("pathway", "hsa")
+path_names <- str_remove(path_names," - Homo sapiens [(human)]*")
+path_df <- data.frame(
+  path_id = str_remove(names(path_names), "path:"),
+  term = as.character(path_names)
+)
+geneset <- geneset %>%
+  left_join(path_df, by="path_id") %>%
+  left_join(symbol, by=c("entrez"="ENTREZID")) %>%
+  dplyr::select(term, gene = SYMBOL)
+```
+
+```{r}
+pathways <- get_pathways(efit_all, 1, 20)
+es_barplot(pathways)
+```
+
+```{r}
+pathways$ora_up %>%
+  DT::datatable(., rownames = FALSE, caption="Over-represented pathways in upregulated genes ",
+            extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=5, 
+                             lengthMenu=c(3,5,10)))
+```
+
+```{r}
+pathways$ora_dn %>%
+  DT::datatable(., rownames = FALSE, caption="Over-represented pathways in dnregulated genes ",
+            extensions = "Buttons", 
+              options = list(paging = TRUE, 
+                             scrollX=TRUE, 
+                             searching = TRUE, 
+                             ordering = TRUE, 
+                             dom = 'Bfrtip', 
+                             buttons = c('copy', 'csv', 'excel', 'pdf'), 
+                             pageLength=5, 
+                             lengthMenu=c(3,5,10)))
+```
+
+## GSEA {.tabset}
+GSEA performs enrichment using all genes. We use `limma::camera` which accounts for inter-gene correlation. A pre-ranked GSEA method (GSEA, fgsea etc.) tends to over-state statistical significance as it ignores inter-gene correlation, treating genes as independent while genes in pathways tend to be positively correlated.
+
+The camera function performs a competitive test to assess whether the genes in a given set are highly ranked in terms of differential expression relative to genes that are not in the set. It uses limma’s linear model framework, taking both our design matrix and contrast matrix and accommodates the observational-level weights we obtained with voom in the differential expression analyses.
+
+After adjusting the variance of the resulting gene set test statistic by a variance inflation factor that depends on the gene-wise correlation (which is set to 0.01 by default, which gives a good compromise between biological interpretability and FDR control for large gene set collections, but can be estimated from the data) and the size of the set, a p-value is returned and adjusted for multiple testing.
+
+We use -log10(Adjusted p-value) in plots to make visualisation more intuitive. Higher values/longer bars correspond to lower p-values. Blue = down, Red = up
+
+### MSigDB
+```{r}
+library(msigdb)
+library(ExperimentHub)
+library(GSEABase)
+
+msigdb.hs <- getMsigdb(org = 'hs', id = 'SYM')
+hm <- subsetCollection(msigdb.hs, 'h')
+msigdb <-  data.frame(gene=unlist(geneIds(hm))) %>% rownames_to_column("term")
+msigdb$term <- str_extract(msigdb$term, ".*V[0-9]|.*[^0-9V]")
+
+set <- split(msigdb$gene, msigdb$term)
+plot_gsea <- function(gsea) {
+    
+  gsea$Direction <- factor(gsea$Direction, levels=c("Up","Down"))
+  gsea <- rownames_to_column(gsea, var="hallmark")
+  gsea <- gsea[gsea$FDR < 0.05,]
+  gsea <- gsea[order(gsea$Direction),]
+  gsea$hallmark <- factor(gsea$hallmark, levels=rev(unique(gsea$hallmark)))
+
+  gsea_up <- gsea[gsea$Direction == "Up",]
+  gsea_dn <- gsea[gsea$Direction == "Down",]
+  
+  # show top n pathways
+  gsea <- rbind(gsea_dn, gsea_up)
+  gsea$FDR <- -log10(gsea$FDR)
+  
+  ggplot(gsea,aes(x=FDR, y=hallmark, fill=Direction)) +
+      geom_bar(stat = "identity", width = 0.2, position = position_dodge(width = 0.5)) +
+      geom_point(aes(x=FDR, y=hallmark, color=Direction), size = 4, position = position_dodge(width = 0.9)) +
+      theme_minimal() +
+      theme(legend.position = "none", axis.text = element_text(size=10), axis.title = element_text(size=14, face="bold")) +
+      labs(x="-log10(Adjusted p-value)", y="HALLMARK") +
+      scale_x_continuous(expand = expansion(mult = c(0, .3)) ) +
+    scale_colour_manual(values=c("Up"="indianred2","Down"="steelblue2"),aesthetics = c("colour", "fill"))
+}
+
+get_pathway_genes <- function(gsea) {
+  sig_sets <- rownames(gsea)[gsea$FDR < 0.05]
+  sig_genes <- lapply(sig_sets, function(gs) {
+  rownames(prot_wide)[ind[[gs]]]
+  })
+
+  names(sig_genes) <- sig_sets
+  dt_df <- tibble(
+    pathway = names(sig_genes),
+    genes = map_chr(sig_genes, ~ paste(.x, collapse = ", "))
+    )
+  DT::datatable(dt_df)
+}
+```
+
+```{r, fig.width=7, fig.height=2}
+ind <- ids2indices(set, rownames(prot_wide))
+contrasts <- makeContrasts(age, levels=design)
+gsea <- limma::camera(y=prot_wide, index=ind, design=design, contrast=contrasts[,1], use.ranks=TRUE, inter.gene.cor=0.01)
+
+plot_gsea(gsea)
+```
+
+```{r}
+get_pathway_genes(gsea)
+```
+
+Full results
+```{r}
+gsea
+```
+
+### WikiPathways
+```{r}
+# https://yulab-smu.top/biomedical-knowledge-mining-book/023-wikipathways.html
+geneset <- read.gmt("/group/tran3/mdu/projects/healthNuts/healthNuts/data/wikipathways-20251110-gmt-Homo_sapiens.gmt")
+
+# convert to gene symbols to match with data
+wiki_genes <- bitr(geneset$gene, fromType="ENTREZID",toType="SYMBOL",OrgDb="org.Hs.eg.db")
+geneset <- left_join(geneset,wiki_genes, by = join_by("gene"=="ENTREZID"))[,c(1,3)]
+colnames(geneset)[2] <- "gene"
+
+geneset$term <- str_replace(geneset$term, "%WikiPathways_20251110%WP[0-9]*%Homo sapiens","")
+
+set <- split(geneset$gene, geneset$term)
+```
+
+```{r, fig.width=7, fig.height=2}
+ind <- ids2indices(set, rownames(prot_wide))
+contrasts <- makeContrasts(age, levels=design)
+gsea <- limma::camera(y=prot_wide, index=ind, design=design, contrast=contrasts[,1], use.ranks=TRUE, inter.gene.cor=0.01)
+
+plot_gsea(gsea)
+```
+
+```{r}
+get_pathway_genes(gsea)
+```
+
+Full results
+```{r}
+gsea
+```
+
+
+<!-- ```{r} -->
+<!-- genes <- c( -->
+<!--   "PTGER2", -->
+<!--   "IL2RA", -->
+<!--   "IL7R", -->
+<!--   "HIPK2", -->
+<!--   "AHNAK", -->
+<!--   "BCL2", -->
+<!--   "CD40", -->
+<!--   "CCL5", -->
+<!--   "TIMP1", -->
+<!--   "SLC7A1", -->
+<!--   "GABBR1", -->
+<!--   "PLSCR1", -->
+<!--   "MX1", -->
+<!--   "IFI44L", -->
+<!--   "GBP4", -->
+<!--   "EPSTI1", -->
+<!--   "CD38", -->
+<!--   "USP18", -->
+<!--   "ISG15", -->
+<!--   "EIF2AK2", -->
+<!--   "IRF7", -->
+<!--   "SLC2A3", -->
+<!--   "IFITM1" -->
+<!-- ) -->
+<!-- data <- t(prot_wide) -->
+<!-- data <- as.data.frame(cbind(data, age=meta$Age)) -->
+
+<!-- # Average cells within each sample + cell type -->
+<!-- df <- data |> -->
+<!--     group_by(age) |> -->
+<!--     summarise( -->
+<!--         across(all_of(genes[genes %in% colnames(data)]), mean, na.rm = TRUE), -->
+<!--         .groups = "drop" -->
+<!--     ) |> -->
+<!--     pivot_longer( -->
+<!--         cols = all_of(genes[genes %in% colnames(data)]), -->
+<!--         names_to = "gene", -->
+<!--         values_to = "expression" -->
+<!--     ) |> -->
+<!--     filter(expression != 0) -->
+<!-- # png("output/figures/olink_protein_exp.png",width=8, height=3, units="in", res=1200) -->
+<!-- ggplot(df, aes(x = age, y = expression)) + -->
+<!--     geom_point(size = 1, alpha = 0.8, na.rm = TRUE) + -->
+<!--     geom_smooth( -->
+<!--         method = "lm", -->
+<!--         se = TRUE, -->
+<!--         na.rm = TRUE -->
+<!--     ) + -->
+<!--     facet_wrap(~gene) + -->
+<!--     theme_classic() -->
+<!-- # dev.off() -->
+<!-- ``` -->
+
+<!-- # ComBat DE -->
+<!-- Trying ComBat-corrected values. -->
+
+<!-- Testing age effect with `limma`. Adjusting for sex, no random effects.  -->
+
+<!-- ```{r} -->
+<!-- combat <- read_csv("data/Olink_ComBat_Corrected_NPX.csv") -->
+<!-- meta <- combat[,1:5] -->
+<!-- combat <- t(as.data.frame(combat)[,6:ncol(combat)]) -->
+<!-- colnames(combat) <- meta$ID -->
+
+<!-- # set up design -->
+<!-- design <- model.matrix(~0 + as.numeric(meta$Age) + as.factor(meta$Sex)) -->
+<!-- colnames(design) <- c("age","female","male") -->
+
+<!-- # model -->
+<!-- fit <- lmFit(combat, design) -->
+<!-- efit_all <- eBayes(fit,robust=TRUE) -->
+<!-- ``` -->
+
+<!-- Summary of results. -->
+<!-- ```{r} -->
+<!-- topTable(efit_all, coef=1, n = 50, confint=TRUE) -->
+<!-- summary(decideTests(efit_all))[,"age"] -->
+<!-- ``` -->
+
+<!-- Interactive volcano plot - using age groups for visualisation only -->
+<!-- ```{r} -->
+<!-- glimmaVolcano(efit_all,  -->
+<!--               geneid = rownames(combat),  -->
+<!--               genes = data.frame(Symbol = rownames(combat)),  -->
+<!--               counts = combat,  -->
+<!--               group = meta$Age_group, -->
+<!--               transform.counts = "none", -->
+<!--               launch=FALSE -->
+<!-- ) -->
+<!-- ``` -->
+
+
+<!-- ```{r} -->
+<!-- topTable(efit_all,coef=1, n=Inf) %>% -->
+<!--  DT::datatable(., -->
+<!--                 caption = "DEG", -->
+<!--               extensions = "Buttons",  -->
+<!--               options = list(paging = TRUE,  -->
+<!--                              scrollX=TRUE,  -->
+<!--                              searching = TRUE,  -->
+<!--                              ordering = TRUE,  -->
+<!--                              dom = 'Bfrtip',  -->
+<!--                              buttons = c('copy', 'csv', 'excel', 'pdf'),  -->
+<!--                              pageLength=10,  -->
+<!--                              lengthMenu=c(3,5,10))) -->
+<!-- ``` -->
+
+<!-- # Pathway analysis {.tabset} -->
+
+<!-- ## ORA -->
+<!-- ### Reactome -->
+
+<!-- ```{r} -->
+<!-- pathways <- get_pathways(efit_all, 1, 20) -->
+<!-- es_barplot(pathways) -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- pathways$ora_up %>% -->
+<!--   DT::datatable(., rownames = FALSE, caption="Over-represented pathways in upregulated genes ", -->
+<!--             extensions = "Buttons",  -->
+<!--               options = list(paging = TRUE,  -->
+<!--                              scrollX=TRUE,  -->
+<!--                              searching = TRUE,  -->
+<!--                              ordering = TRUE,  -->
+<!--                              dom = 'Bfrtip',  -->
+<!--                              buttons = c('copy', 'csv', 'excel', 'pdf'),  -->
+<!--                              pageLength=5,  -->
+<!--                              lengthMenu=c(3,5,10))) -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- pathways$ora_dn %>% -->
+<!--   DT::datatable(., rownames = FALSE, caption="Over-represented pathways in dnregulated genes ", -->
+<!--             extensions = "Buttons",  -->
+<!--               options = list(paging = TRUE,  -->
+<!--                              scrollX=TRUE,  -->
+<!--                              searching = TRUE,  -->
+<!--                              ordering = TRUE,  -->
+<!--                              dom = 'Bfrtip',  -->
+<!--                              buttons = c('copy', 'csv', 'excel', 'pdf'),  -->
+<!--                              pageLength=5,  -->
+<!--                              lengthMenu=c(3,5,10))) -->
+<!-- ``` -->
+
+<!-- ### MSigDB -->
+
+<!-- No results -->
+
+<!-- ### WikiPathways -->
+
+<!-- ```{r} -->
+<!-- # https://yulab-smu.top/biomedical-knowledge-mining-book/023-wikipathways.html -->
+<!-- geneset <- read.gmt("/group/tran3/mdu/projects/healthNuts/healthNuts/data/wikipathways-20251110-gmt-Homo_sapiens.gmt") -->
+
+<!-- # convert to gene symbols to match with data -->
+<!-- wiki_genes <- bitr(geneset$gene, fromType="ENTREZID",toType="SYMBOL",OrgDb="org.Hs.eg.db") -->
+<!-- geneset <- left_join(geneset,wiki_genes, by = join_by("gene"=="ENTREZID"))[,c(1,3)] -->
+<!-- colnames(geneset)[2] <- "gene" -->
+
+<!-- geneset$term <- str_replace(geneset$term, "%WikiPathways_20251110%WP[0-9]*%Homo sapiens","") -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- pathways <- get_pathways(efit_all, 1, 20) -->
+<!-- es_barplot(pathways) -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- pathways$ora_up %>% -->
+<!--   DT::datatable(., rownames = FALSE, caption="Over-represented pathways in upregulated genes ", -->
+<!--             extensions = "Buttons",  -->
+<!--               options = list(paging = TRUE,  -->
+<!--                              scrollX=TRUE,  -->
+<!--                              searching = TRUE,  -->
+<!--                              ordering = TRUE,  -->
+<!--                              dom = 'Bfrtip',  -->
+<!--                              buttons = c('copy', 'csv', 'excel', 'pdf'),  -->
+<!--                              pageLength=5,  -->
+<!--                              lengthMenu=c(3,5,10))) -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- pathways$ora_dn %>% -->
+<!--   DT::datatable(., rownames = FALSE, caption="Over-represented pathways in dnregulated genes ", -->
+<!--             extensions = "Buttons",  -->
+<!--               options = list(paging = TRUE,  -->
+<!--                              scrollX=TRUE,  -->
+<!--                              searching = TRUE,  -->
+<!--                              ordering = TRUE,  -->
+<!--                              dom = 'Bfrtip',  -->
+<!--                              buttons = c('copy', 'csv', 'excel', 'pdf'),  -->
+<!--                              pageLength=5,  -->
+<!--                              lengthMenu=c(3,5,10))) -->
+<!-- ``` -->
+
+
+
+<!-- ### KEGG -->
+
+<!-- ```{r} -->
+<!-- # get kegg paths and used entrez ids to map to pathway names -->
+<!-- library(KEGGREST) -->
+<!-- kegg <- keggLink("pathway","hsa") -->
+<!-- geneset <- data.frame( -->
+<!--   entrez = str_remove(names(kegg), "hsa:"), -->
+<!--   path_id = str_remove(kegg, "path:") -->
+<!-- ) -->
+<!-- symbol <- bitr(geneset$entrez, fromType="ENTREZID", -->
+<!--                toType="SYMBOL", OrgDb="org.Hs.eg.db") -->
+<!-- path_names <- keggList("pathway", "hsa") -->
+<!-- path_names <- str_remove(path_names," - Homo sapiens [(human)]*") -->
+<!-- path_df <- data.frame( -->
+<!--   path_id = str_remove(names(path_names), "path:"), -->
+<!--   term = as.character(path_names) -->
+<!-- ) -->
+<!-- geneset <- geneset %>% -->
+<!--   left_join(path_df, by="path_id") %>% -->
+<!--   left_join(symbol, by=c("entrez"="ENTREZID")) %>% -->
+<!--   dplyr::select(term, gene = SYMBOL) -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- pathways <- get_pathways(efit_all, 1, 20) -->
+<!-- es_barplot(pathways) -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- pathways$ora_up %>% -->
+<!--   DT::datatable(., rownames = FALSE, caption="Over-represented pathways in upregulated genes ", -->
+<!--             extensions = "Buttons",  -->
+<!--               options = list(paging = TRUE,  -->
+<!--                              scrollX=TRUE,  -->
+<!--                              searching = TRUE,  -->
+<!--                              ordering = TRUE,  -->
+<!--                              dom = 'Bfrtip',  -->
+<!--                              buttons = c('copy', 'csv', 'excel', 'pdf'),  -->
+<!--                              pageLength=5,  -->
+<!--                              lengthMenu=c(3,5,10))) -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- pathways$ora_dn %>% -->
+<!--   DT::datatable(., rownames = FALSE, caption="Over-represented pathways in dnregulated genes ", -->
+<!--             extensions = "Buttons",  -->
+<!--               options = list(paging = TRUE,  -->
+<!--                              scrollX=TRUE,  -->
+<!--                              searching = TRUE,  -->
+<!--                              ordering = TRUE,  -->
+<!--                              dom = 'Bfrtip',  -->
+<!--                              buttons = c('copy', 'csv', 'excel', 'pdf'),  -->
+<!--                              pageLength=5,  -->
+<!--                              lengthMenu=c(3,5,10))) -->
+<!-- ``` -->
+
+<!-- ## GSEA {.tabset} -->
+<!-- GSEA performs enrichment using all genes. We use `limma::camera` which accounts for inter-gene correlation. A pre-ranked GSEA method (GSEA, fgsea etc.) tends to over-state statistical significance as it ignores inter-gene correlation, treating genes as independent while genes in pathways tend to be positively correlated. -->
+
+<!-- The camera function performs a competitive test to assess whether the genes in a given set are highly ranked in terms of differential expression relative to genes that are not in the set. It uses limma’s linear model framework, taking both our design matrix and contrast matrix and accommodates the observational-level weights we obtained with voom in the differential expression analyses. -->
+
+<!-- After adjusting the variance of the resulting gene set test statistic by a variance inflation factor that depends on the gene-wise correlation (which is set to 0.01 by default, which gives a good compromise between biological interpretability and FDR control for large gene set collections, but can be estimated from the data) and the size of the set, a p-value is returned and adjusted for multiple testing. -->
+
+<!-- We use -log10(Adjusted p-value) in plots to make visualisation more intuitive. Higher values/longer bars correspond to lower p-values. Blue = down, Red = up -->
+
+<!-- ### MSigDB -->
+<!-- ```{r} -->
+<!-- library(msigdb) -->
+<!-- library(ExperimentHub) -->
+<!-- library(GSEABase) -->
+
+<!-- msigdb.hs <- getMsigdb(org = 'hs', id = 'SYM') -->
+<!-- hm <- subsetCollection(msigdb.hs, 'h') -->
+<!-- msigdb <-  data.frame(gene=unlist(geneIds(hm))) %>% rownames_to_column("term") -->
+<!-- msigdb$term <- str_extract(msigdb$term, ".*V[0-9]|.*[^0-9V]") -->
+
+<!-- set <- split(msigdb$gene, msigdb$term) -->
+<!-- plot_gsea <- function(gsea) { -->
+
+<!--   gsea$Direction <- factor(gsea$Direction, levels=c("Up","Down")) -->
+<!--   gsea <- rownames_to_column(gsea, var="hallmark") -->
+<!--   gsea <- gsea[gsea$FDR < 0.05,] -->
+<!--   gsea <- gsea[order(gsea$Direction),] -->
+<!--   gsea$hallmark <- factor(gsea$hallmark, levels=rev(unique(gsea$hallmark))) -->
+
+<!--   gsea_up <- gsea[gsea$Direction == "Up",] -->
+<!--   gsea_dn <- gsea[gsea$Direction == "Down",] -->
+
+<!--   # show top n pathways -->
+<!--   gsea <- rbind(gsea_dn, gsea_up) -->
+<!--   gsea$FDR <- -log10(gsea$FDR) -->
+
+<!--   ggplot(gsea,aes(x=FDR, y=hallmark, fill=Direction)) + -->
+<!--       geom_bar(stat = "identity", width = 0.2, position = position_dodge(width = 0.5)) + -->
+<!--       geom_point(aes(x=FDR, y=hallmark, color=Direction), size = 4, position = position_dodge(width = 0.9)) + -->
+<!--       theme_minimal() + -->
+<!--       theme(legend.position = "none", axis.text = element_text(size=10), axis.title = element_text(size=14, face="bold")) + -->
+<!--       labs(x="-log10(Adjusted p-value)", y="HALLMARK") + -->
+<!--       scale_x_continuous(expand = expansion(mult = c(0, .3)) ) + -->
+<!--     scale_colour_manual(values=c("Up"="indianred2","Down"="steelblue2"),aesthetics = c("colour", "fill")) -->
+<!-- } -->
+
+<!-- get_pathway_genes <- function(gsea) { -->
+<!--   sig_sets <- rownames(gsea)[gsea$FDR < 0.05] -->
+<!--   sig_genes <- lapply(sig_sets, function(gs) { -->
+<!--   rownames(prot_wide)[ind[[gs]]] -->
+<!--   }) -->
+
+<!--   names(sig_genes) <- sig_sets -->
+<!--   dt_df <- tibble( -->
+<!--     pathway = names(sig_genes), -->
+<!--     genes = map_chr(sig_genes, ~ paste(.x, collapse = ", ")) -->
+<!--     ) -->
+<!--   DT::datatable(dt_df) -->
+<!-- } -->
+<!-- ``` -->
+
+<!-- ```{r, fig.width=7, fig.height=2} -->
+<!-- ind <- ids2indices(set, rownames(combat)) -->
+<!-- contrasts <- makeContrasts(age, levels=design) -->
+<!-- gsea <- limma::camera(y=combat, index=ind, design=design, contrast=contrasts[,1], use.ranks=TRUE, trend.var=TRUE, inter.gene.cor=0.01) -->
+
+<!-- plot_gsea(gsea) -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- get_pathway_genes(gsea) -->
+<!-- ``` -->
+
+<!-- Full results -->
+<!-- ```{r} -->
+<!-- gsea -->
+<!-- ``` -->
+
+<!-- ### WikiPathways -->
+<!-- ```{r} -->
+<!-- # https://yulab-smu.top/biomedical-knowledge-mining-book/023-wikipathways.html -->
+<!-- geneset <- read.gmt("/group/tran3/mdu/projects/healthNuts/healthNuts/data/wikipathways-20251110-gmt-Homo_sapiens.gmt") -->
+
+<!-- # convert to gene symbols to match with data -->
+<!-- wiki_genes <- bitr(geneset$gene, fromType="ENTREZID",toType="SYMBOL",OrgDb="org.Hs.eg.db") -->
+<!-- geneset <- left_join(geneset,wiki_genes, by = join_by("gene"=="ENTREZID"))[,c(1,3)] -->
+<!-- colnames(geneset)[2] <- "gene" -->
+
+<!-- geneset$term <- str_replace(geneset$term, "%WikiPathways_20251110%WP[0-9]*%Homo sapiens","") -->
+
+<!-- set <- split(geneset$gene, geneset$term) -->
+<!-- ``` -->
+
+<!-- ```{r, fig.width=7, fig.height=2} -->
+<!-- ind <- ids2indices(set, rownames(combat)) -->
+<!-- contrasts <- makeContrasts(age, levels=design) -->
+<!-- gsea <- limma::camera(y=combat, index=ind, design=design, contrast=contrasts[,1], use.ranks=TRUE, inter.gene.cor=0.01) -->
+
+<!-- plot_gsea(gsea) -->
+<!-- ``` -->
+
+<!-- ```{r} -->
+<!-- get_pathway_genes(gsea) -->
+<!-- ``` -->
+
+<!-- Full results -->
+<!-- ```{r} -->
+<!-- gsea -->
+<!-- ``` -->

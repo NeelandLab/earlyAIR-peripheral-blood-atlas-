@@ -1,0 +1,401 @@
+---
+title: "Cell type annotation without LONZA samples"
+author:
+  - name: Mei Du
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    code_folding: hide
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+library(cowplot)
+library(SingleR)
+library(celldex)
+library(dplyr)
+library(scater)
+library(RColorBrewer)
+library(janitor)
+library(tidyverse)
+library(scran)
+library(batchelor)
+library(patchwork)
+```
+
+We can use various computational approaches that exploit prior information to assign meaning to an uncharacterised scRNA-seq dataset. We can directly compare our expression profiles to published reference datasets where each sample or cell has already been annotated with its putative biological state by domain experts through automatic annotation with `SingleR`. We can also perform marker gene detection to construct de novo marker gene lists that can be used to interpret results. In practice, a combination of automated and manual annotation methods are usually necessary to properly annotate an scRNA-seq data set.
+
+# Load data
+
+We start with the processed object created in [Dataset integration without LONZA](integration_no_LONZA.html)
+
+```{r}
+sce <- readRDS("output/sce.corrected.clustered_no_LONZA.RDS")
+sce$cluster <- as.factor(sce$res_0.3)
+rownames(colData(sce)) <- paste0(sce$batch,"_",rownames(colData(sce)))
+sce$Sex <- factor(sce$Sex, levels=c("F","M"))
+```
+
+```{r, fig.cap = "UMAP plots, where each point is a cell and is coloured according to the legend."}
+p1 <- plotUMAP(sce, colour_by = "cluster", text_by = "cluster",
+        point_size = 0.25, text_size =4) +
+  theme_cowplot(font_size = 12)
+p2 <- plotUMAP(sce, colour_by = "Sample", point_size = 0.5) +
+  theme_cowplot(font_size = 10)
+p3 <- plotUMAP(sce, colour_by = "Sex", point_size = 0.25) +
+  theme_cowplot(font_size = 12)
+p1+p3
+p2
+```
+
+```{r, fig.cap = "Breakdown of clusters by experimental factors."}
+col.sample <- colorRampPalette(brewer.pal(12, "Paired"))(length(unique(sce$Sample)))
+names(col.sample) <- unique(sce$Sample)
+col.cluster <- colorRampPalette(brewer.pal(12, "Set3"))(length(unique(sce$cluster)))
+names(col.cluster) <- unique(sce$cluster)
+
+p1 <- ggcells(sce) +
+  geom_bar(
+    aes(x = cluster, fill = Sample),
+    position = position_fill(reverse = TRUE)) +
+  scale_fill_manual(values = col.sample) +
+  coord_flip() +
+  ylab("Frequency") +
+  theme_cowplot(font_size = 10)
+p2 <- ggcells(sce) +
+  geom_bar(aes(x = cluster, fill = cluster)) +
+   scale_fill_manual(values = col.cluster)  +
+  coord_flip() +
+  ylab("Number of cells") +
+  theme_cowplot(font_size = 12)
+p3 <- ggcells(sce) +
+  geom_bar(
+    aes(x = cluster, fill = Sex),
+    position = position_fill(reverse = TRUE)) +
+  scale_fill_brewer(palette="Set1") +
+  coord_flip() +
+  ylab("Frequency") +
+  theme_cowplot(font_size = 12)
+p2+p3
+p1
+```
+
+# Annotation using public references
+
+## SingleR 
+
+We use `SingleR` where, given a reference data set(s) of samples with known labels, it labels new cells from a test data set based on similarity to the reference set(s). SingleR can annotate at both the cluster-level and at the cell-level. The trade-off between cluster-level and cell-level annotation is one of increased robustness to noise (cluster-level) vs. increased resolution (cell-level). We will try both approaches.
+
+Below is an overview of the cell types available in 3 references: Human Primary Cell Atlas, Blueprint Encode, and Novershtern hematopoietic data.
+
+### References {.tabset}
+
+#### BlueprintEncode
+
+```{r}
+encode <- celldex::BlueprintEncodeData()
+as.data.frame(colData(encode)) %>%
+  dplyr::count(label.main, label.fine) %>%
+  dplyr::arrange(label.main) %>%
+  knitr::kable() 
+```
+
+#### HPCA
+
+```{r}
+hpca <- celldex::HumanPrimaryCellAtlasData()
+as.data.frame(colData(hpca)) %>%
+  dplyr::count(label.main, label.fine) %>%
+  dplyr::arrange(label.main) %>%
+  knitr::kable() 
+```
+
+#### Novershtern
+
+```{r}
+nov <- celldex::NovershternHematopoieticData()
+as.data.frame(colData(nov)) %>%
+  dplyr::count(label.main, label.fine) %>%
+  dplyr::arrange(label.main) %>%
+  knitr::kable() 
+```
+
+##
+
+We use all references to annotate the dataset. The labels are fairly unambiguous.
+
+```{r}
+# make gene names rownames in sce
+rownames(sce) <- rowData(sce)$Symbol
+
+# get cluster predictions
+pred_cluster <- SingleR(test = assay(sce), clusters = sce$cluster, ref = list(hpca = hpca, encode = encode, nov = nov), labels = list(hpca$label.fine, encode$label.fine, nov$label.fine))
+
+# Check the final label from the combined assignment.
+table(pred_cluster$labels)
+
+# Check the 'winning' reference for each cell.
+# table(pred_cluster$reference)
+
+labels <- pred_cluster$labels
+names(labels) <- 1:length(labels)
+sce$singleR_label <- as.character(labels[sce$cluster])
+
+tabyl(
+  data.frame(cluster = sce$cluster, label = sce$singleR_label),
+  label,
+  cluster) %>%
+  adorn_totals("col") %>%
+  adorn_percentages("col") %>%
+  adorn_pct_formatting() %>%
+  adorn_ns() %>%
+  adorn_title() %>%
+  knitr::kable(caption = "Labels for cells in each cluster.")
+```
+
+```{r, fig.cap="Heatmap of the log-transformed number of cells in each combination of cluster (column) and label (row)."}
+tab <- table(cluster=sce$singleR_label, label=sce$cluster)
+pheatmap::pheatmap(log10(tab+10))
+```
+
+```{r, fig.cap=" SingleR cell type labels overlayed on the UMAP plot."}
+plotUMAP(sce, colour_by = "singleR_label", text_by = "cluster")
+```
+
+## Azimuth
+
+We also try using the Azimuth PBMC reference. To do this, we first convert the SCE object to a Seurat object to run Azimuth, then add the annotations back to the original SCE object.
+
+```{r, include=FALSE, eval=FALSE}
+convertSCEtoSeurat <- function(sce) {
+  library(Seurat)
+  # counts <- assays(sce)$counts
+  # logcounts <- assays(sce)$logcounts
+
+  seu <- CreateSeuratObject(counts = assay(sce))
+
+  # Add all metadata from the colData of the SCE object to the Seurat object
+  metadata <- as.data.frame(colData(sce))
+  rownames(metadata) <- colnames(sce)
+  seu@meta.data <- cbind(seu@meta.data, metadata)
+
+  # If the SCE object has PCA results, add them to the Seurat object
+  pca_results <- reducedDims(sce)$PCA
+  rownames(pca_results) <- colnames(sce)
+  seu@reductions[["pca"]] <- CreateDimReducObject(embeddings = pca_results, key = "pca_", assay = DefaultAssay(seu))
+
+  umap_results <- reducedDims(sce)$UMAP
+  rownames(umap_results) <- colnames(sce)
+  seu@reductions[["umap"]] <- CreateDimReducObject(embeddings = umap_results, key = "umap_", assay = DefaultAssay(seu))
+
+  return(seu)
+}
+```
+
+```{r, eval=FALSE}
+seu <- convertSCEtoSeurat(sce)
+# saveRDS(seu, "output/seu_no_LONZA.RDS")
+# seu <- readRDS("output/seu_no_LONZA.RDS")
+# options(future.globals.maxSize = 8000 * 1024^2) # increase size
+seu <- Azimuth::RunAzimuth(seu, reference = "pbmcref")
+# saveRDS(seu@meta.data[,c("predicted.celltype.l1","predicted.celltype.l2","predicted.celltype.l3")], "output/azimuth.RDS")
+azimuth <- readRDS("output/azimuth.RDS")
+colData(sce) <- cbind(colData(sce), azimuth)
+saveRDS(sce, "output/sce.annotated_no_LONZA.RDS")
+```
+
+```{r, fig.cap=" Azimuth level 2 cell type labels overlayed on the UMAP plot."}
+sce <- readRDS("output/sce.annotated_no_LONZA.RDS")
+plotUMAP(sce, colour_by = "predicted.celltype.l2", text_by = "cluster")
+```
+
+```{r}
+tabyl(
+  data.frame(cluster = sce$cluster, label = sce$predicted.celltype.l2),
+  label,
+  cluster) %>%
+  adorn_totals("col") %>%
+  adorn_percentages("col") %>%
+  adorn_pct_formatting() %>%
+  adorn_ns() %>%
+  adorn_title() %>%
+  knitr::kable(caption = "Labels for cells in each cluster.")
+```
+
+
+# Cell type subsets
+
+We group cells by cluster based on knowledge of cell type labels from Melanie:
+
+* 1, 3, 5, 6, 10, 11, 12, 13 - T/NK cell parent
+* 4, 7, 9, 14 - Innate cell parent
+* 2, 8, 15 - B cell
+
+
+```{r, eval=FALSE}
+parent_celltype <- as.numeric(sce$cluster)
+parent_celltype[parent_celltype %in% c(2, 8, 15)] <- "B cell parent"
+parent_celltype[parent_celltype %in% c(1, 3, 5, 6, 10, 11, 12, 13)] <- "T/NK cell parent"
+parent_celltype[parent_celltype %in% c(4, 7, 9, 14)] <- "Innate cell parent"
+
+sce$parent_celltype <- parent_celltype
+saveRDS(sce, "output/sce.annotated.refined.no_LONZA.RDS")
+```
+
+```{r, fig.width=16, fig.cap=" UMAP plot grouped by cluster (left) UMAP plot with Azimuth level 2 annotations (right).", fig.height=8}
+sce <- readRDS("output/sce.annotated.refined.no_LONZA.RDS")
+plotUMAP(sce, colour_by = "cluster", text_by = "cluster") +
+plotUMAP(sce, colour_by = "parent_celltype", text_by = "cluster") + scale_colour_manual(values=rev(as.character(palette.colors(21, "Polychrome 36"))))
+```
+
+## T/NK cells
+
+```{r, include=FALSE}
+get_clusters <- function(sce, res) {
+  
+  for (resolution in res) {
+    clusters <- igraph::cluster_louvain(snn_gr, resolution = resolution)
+    cluster_col_name <- paste0("subcluster_", resolution)
+    sce[[cluster_col_name]] <- factor(clusters$membership)
+    
+    # Generate cluster colours
+    generate_colors <- function(n) {
+      if (n <= 20) {
+        return(scater:::.get_palette("tableau20")[1:n])
+        } else {
+          return(grDevices::colorRampPalette(RColorBrewer::brewer.pal(8, "Set3"))(n))
+        }
+      }
+    n_clusters <- length(levels(sce[[cluster_col_name]]))
+    cluster_colours <- setNames(
+      generate_colors(n_clusters),
+      levels(sce[[cluster_col_name]])
+    )
+    cluster_colours <- cluster_colours[!is.na(names(cluster_colours))]
+    colour_col_name <- paste0("cluster_colours_", resolution)
+    sce[[colour_col_name]] <- cluster_colours[sce[[cluster_col_name]]]
+  }
+  
+  return(sce)
+}
+```
+
+```{r,eval=FALSE}
+sce.T_NK <- sce[,sce$parent_celltype %in% c("T/NK cell parent")]
+
+mito_set <- rownames(sce.T_NK)[which(rowData(sce.T_NK)$Chr %in% c("MT","Mt"))]
+
+# Re-process                              
+set.seed(78985)
+dec <- modelGeneVar(sce.T_NK, block=sce.T_NK$batch)
+hvgs <- getTopHVGs(dec,var.threshold = 0)
+hvgs <- setdiff(hvgs, mito_set)
+hvgs <- head(hvgs, 5000) 
+
+# PCA
+sce.T_NK <- denoisePCA(sce.T_NK,technical=dec,subset.row=hvgs)
+
+# Data integration
+mnn_out <- fastMNN(
+  multiBatchNorm(sce.T_NK, batch = sce.T_NK$batch),
+  batch = sce.T_NK$batch,
+  cos.norm = FALSE,
+  d = ncol(reducedDim(sce.T_NK, "PCA")),
+  auto.merge = TRUE,
+  subset.row = hvgs,
+  correct.all = TRUE)
+reducedDim(sce.T_NK, "corrected") <- reducedDim(mnn_out, "corrected")
+# reducedDim(sce.T_NK, "reconstructed") <- assay(mnn_out, "reconstructed")
+
+# Compute UMAP coordinates for the MNN-corrected PCA
+sce.T_NK <- runUMAP(sce.T_NK, dimred = "corrected")
+
+# Re-do clustering
+snn_gr <- buildSNNGraph(sce.T_NK, use.dimred = "corrected",BPPARAM=BiocParallel::MulticoreParam(8))
+sce.T_NK <- get_clusters(sce.T_NK, seq(0.2,0.9,by=0.1))
+
+saveRDS(sce.T_NK, "output/sce.T_NK.RDS")
+```
+
+## Innate cells
+
+```{r,eval=FALSE}
+sce.mono <- sce[,sce$parent_celltype == "Innate cell parent"]
+
+mito_set <- rownames(sce.mono)[which(rowData(sce.mono)$Chr %in% c("MT","Mt"))]
+
+# Re-process                              
+set.seed(78986)
+dec <- modelGeneVar(sce.mono, block=sce.mono$batch)
+hvgs <- getTopHVGs(dec,var.threshold = 0)
+hvgs <- setdiff(hvgs, mito_set)
+hvgs <- head(hvgs, 5000) 
+
+# PCA
+sce.mono <- denoisePCA(sce.mono,technical=dec,subset.row=hvgs)
+
+# Data integration
+mnn_out <- fastMNN(
+  multiBatchNorm(sce.mono, batch = sce.mono$batch),
+  batch = sce.mono$batch,
+  cos.norm = FALSE,
+  d = ncol(reducedDim(sce.mono, "PCA")),
+  auto.merge = TRUE,
+  subset.row = hvgs,
+  correct.all = TRUE)
+reducedDim(sce.mono, "corrected") <- reducedDim(mnn_out, "corrected")
+# reducedDim(sce.mono, "reconstructed") <- assay(mnn_out, "reconstructed")
+
+# Compute UMAP coordinates for the MNN-corrected PCA
+sce.mono <- runUMAP(sce.mono, dimred = "corrected")
+
+# Re-do clustering
+snn_gr <- buildSNNGraph(sce.mono, use.dimred = "corrected",BPPARAM=BiocParallel::MulticoreParam(8))
+sce.mono <- get_clusters(sce.mono, seq(0.1,1,by=0.1))
+
+# saveRDS(sce.mono, "output/sce.innate.RDS")
+```
+
+## B cells
+
+
+```{r,eval=FALSE}
+sce.B <- sce[,sce$parent_celltype == "B cell parent"]
+
+mito_set <- rownames(sce.B)[which(rowData(sce.B)$Chr %in% c("MT","Mt"))]
+
+# Re-process                              
+set.seed(78980)
+dec <- modelGeneVar(sce.B, block=sce.B$batch)
+hvgs <- getTopHVGs(dec,var.threshold = 0)
+hvgs <- setdiff(hvgs, mito_set)
+hvgs <- head(hvgs, 5000) 
+
+# PCA
+sce.B <- denoisePCA(sce.B,technical=dec,subset.row=hvgs)
+
+# Data integration
+mnn_out <- fastMNN(
+  multiBatchNorm(sce.B, batch = sce.B$batch),
+  batch = sce.B$batch,
+  cos.norm = FALSE,
+  d = ncol(reducedDim(sce.B, "PCA")),
+  auto.merge = TRUE,
+  subset.row = hvgs,
+  correct.all = TRUE)
+reducedDim(sce.B, "corrected") <- reducedDim(mnn_out, "corrected")
+# reducedDim(sce.B, "reconstructed") <- assay(mnn_out, "reconstructed")
+
+# Compute UMAP coordinates for the MNN-corrected PCA
+sce.B <- runUMAP(sce.B, dimred = "corrected")
+
+# Re-do clustering
+snn_gr <- buildSNNGraph(sce.B, use.dimred = "corrected",BPPARAM=BiocParallel::MulticoreParam(8))
+sce.B <- get_clusters(sce.B, seq(0.1,1,by=0.1))
+
+# saveRDS(sce.B, "output/sce.Bcells.RDS")
+```

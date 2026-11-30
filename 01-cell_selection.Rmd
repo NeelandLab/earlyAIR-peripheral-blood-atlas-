@@ -1,0 +1,695 @@
+---
+title: "Cell selection without LONZA samples"
+author:
+  - name: Mei Du
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    code_folding: hide
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning=FALSE, message=FALSE)
+library(SingleCellExperiment)
+library(bluster)
+library(scran)
+library(ggplot2)
+library(cowplot)
+library(patchwork)
+library(scater)
+library(scDblFinder)
+library(BiocParallel)
+library(Glimma)
+library(RColorBrewer)
+```
+
+scRNA-seq datasets generated with 10X will include droplets that are not relevant to the study, even after the initial quality control, which we don’t want to include in downstream analyses. In this section we aim to filter out these ‘unwanted’ droplets and retain only those droplets containing ‘biologically relevant’ cells. 
+
+The `scDblFinder()` function (Germain et al. 2021) combines a simulated doublet density approach with an iterative classification scheme. For each observed cell, an initial score is computed by combining the fraction of simulated doublets in its neighborhood with another score based on co-expression of mutually exclusive gene pairs (Bais and Kostka 2020). A threshold is chosen that best distinguishes between the real and simulated cells, allowing us to obtain putative doublet calls among the real cells.
+
+# Batch 1
+
+```{r}
+b1 <- readRDS("output/sce_batch1_no_LONZA_processed.RDS")
+colLabels(b1) <- b1$quick.clust
+set.seed(10010101)
+
+b1.dbl <- scDblFinder(b1,clusters=colLabels(b1), samples="Sample", BPPARAM=MulticoreParam(8))
+```
+
+There are several clusters that are highly enriched in doublets.
+
+```{r, fig.cap="Breakdown of clusters."}
+ggcells(b1.dbl) +
+  geom_bar(aes(x = label, fill = scDblFinder.class),position = position_fill()) +
+  coord_flip() +
+  xlab("Cluster") +
+  ylab("Proportion") +
+  theme_cowplot(font_size = 12) +
+  scale_fill_brewer(palette="Set2")
+```
+
+```{r, fig.cap = "UMAP plot where each point is a cell coloured according to its scDblFinder() score."}
+plotUMAP(b1.dbl, colour_by="scDblFinder.score")
+```
+
+We can also extract explicit doublet calls for each cell based on the final threshold from the iterative process.
+
+```{r}
+table(b1.dbl$scDblFinder.class)
+```
+
+We check for cell type loss by looking for systematic differences in gene expression between the discarded and retained cells.
+```{r}
+keep <- b1.dbl$scDblFinder.class == "singlet"
+lost <- calculateAverage(counts(b1.dbl[, !keep]))
+kept <- calculateAverage(counts(b1.dbl)[, keep])
+
+logged <- edgeR::cpm(cbind(lost, kept), log = TRUE, prior.count = 2)
+logFC <- logged[, 1] - logged[, 2]
+abundance <- rowMeans(logged)
+```
+
+There are some genes with a large logFC between "lost" and "kept" droplets. These appear to be immune genes that have higher expression in the "lost" droplets.
+
+```{r}
+glimmaXY(
+  x = abundance, 
+  y = logFC,
+  xlab = "abundance",
+  ylab = "logFC",
+  counts = cbind(lost, kept),
+  groups = factor(c("lost", "kept")),
+  anno = cbind(
+    as.data.frame(rowData(b1.dbl)), 
+    data.frame(GeneID = rownames(b1.dbl), stringsAsFactors = FALSE)),
+  display.columns = c("Symbol", "ID"),
+  transform.counts = "none",
+  main = "lost vs. kept")
+```
+
+The increased immune gene expression in these droplets could indicate that there were a high proportion of immune-like doublets removed. More likely, however, is that these are doublets comprised of 2 different cell types. To further investigate this, we identify the two potential ‘source’ clusters that could give rise to the doublet clusters.
+
+The below figures shows the marker genes for the doublet clusters. We see that every gene detected in these clusters is also expressed in either of the two proposed source clusters. We therefore conclude that these clusters are indeed largely comprised of doublets from two distinct cell types.
+
+```{r}
+dbl_out <- findDoubletClusters(b1.dbl, b1.dbl$label)
+rownames(b1.dbl) <- rowData(b1.dbl)$Symbol
+markers <- findMarkers(b1.dbl, b1.dbl$label, direction = "up")
+doublet_enriched_clusters <- c(5,10,12,24,26)
+col.label <- colorRampPalette(brewer.pal(11, "Paired"))(length(unique(b1.dbl$label)))
+names(col.label) <- levels(b1.dbl$label)
+heatmaps <- list()
+for (cluster in doublet_enriched_clusters) {
+  dbl_markers <- markers[[cluster]]
+  chosen <- rownames(dbl_markers)[dbl_markers$Top <= 5]
+  title <- paste0(
+    cluster,
+    " (",
+    dbl_out[cluster, "source1"],
+    ", ",
+    dbl_out[cluster, "source2"],
+    ")")
+  heatmaps[[cluster]] <- plotHeatmap(
+    b1.dbl,
+    order_columns_by = "label",
+    column_annotation_colors = list(label=col.label),
+    features = chosen,
+    center = TRUE,
+    zlim = c(-5, 5),
+    color = hcl.colors(101, "Blue-Red 3"),
+    main = title,
+    silent = TRUE,
+    fontsize = 5)
+}
+```
+
+## Doublet marker genes {.tabset}
+
+### 5
+
+```{r}
+heatmaps[[5]]
+```
+
+### 10
+
+```{r}
+heatmaps[[10]]
+```
+
+### 12
+
+```{r}
+heatmaps[[12]]
+```
+
+### 24
+
+```{r}
+heatmaps[[24]]
+```
+
+### 26
+
+```{r}
+heatmaps[[26]]
+```
+
+## Summary and re-processing
+
+We opt to remove the droplets in the doublet-enriched clusters. This removes 5,356 droplets, retaining 79,921 droplets for further analysis. 
+
+```{r}
+sce.1.processed <- b1.dbl[, keep]
+```
+
+```{r, eval=FALSE}
+dec.1 <- modelGeneVar(sce.1.processed, block=sce.1.processed$Sample)
+chosen.hvgs.1 <- getTopHVGs(dec.1, n=5000)
+
+set.seed(101)
+sce.1.processed <- fixedPCA(sce.1.processed, subset.row = chosen.hvgs.1, rank = 50, BPPARAM = BiocParallel::MulticoreParam(16))
+
+set.seed(231832)
+sce.1.processed <- runUMAP(sce.1.processed, dimred = "PCA", BPPARAM = BiocParallel::MulticoreParam(32))
+
+set.seed(1004)
+colLabels(sce.1.processed) <- clusterCells(
+  sce.1.processed,
+  use.dimred = "PCA",
+  BLUSPARAM = TwoStepParam(
+    first = KmeansParam(centers = ceiling(ncol(sce.1.processed) / 10)),
+    second = NNGraphParam(k = 5, BPPARAM = BiocParallel::MulticoreParam(32))))
+
+saveRDS(sce.1.processed, "output/sce_batch1_no_LONZA_processed_singlet.RDS")
+```
+
+```{r}
+sce.1.processed
+```
+
+# Batch 2
+
+```{r}
+b2 <- readRDS("output/sce_batch2_no_LONZA_processed.RDS")
+colLabels(b2) <- b2$quick.clust
+set.seed(10010102)
+
+b2.dbl <- scDblFinder(b2,clusters=colLabels(b2), samples="Sample", BPPARAM=MulticoreParam(8))
+```
+
+There are several clusters that are highly enriched in doublets.
+
+```{r, fig.cap="Breakdown of clusters."}
+ggcells(b2.dbl) +
+  geom_bar(aes(x = label, fill = scDblFinder.class),position = position_fill()) +
+  coord_flip() +
+  xlab("Cluster") +
+  ylab("Proportion") +
+  theme_cowplot(font_size = 12) +
+  scale_fill_brewer(palette="Set2")
+```
+
+```{r, fig.cap = "UMAP plot where each point is a cell coloured according to its scDblFinder() score."}
+plotUMAP(b2.dbl, colour_by="scDblFinder.score")
+```
+
+We can also extract explicit doublet calls for each cell based on the final threshold from the iterative process.
+
+```{r}
+table(b2.dbl$scDblFinder.class)
+```
+
+We check for cell type loss by looking for systematic differences in gene expression between the discarded and retained cells.
+```{r}
+keep <- b2.dbl$scDblFinder.class == "singlet"
+lost <- calculateAverage(counts(b2.dbl[, !keep]))
+kept <- calculateAverage(counts(b2.dbl)[, keep])
+
+logged <- edgeR::cpm(cbind(lost, kept), log = TRUE, prior.count = 2)
+logFC <- logged[, 1] - logged[, 2]
+abundance <- rowMeans(logged)
+```
+
+There are some genes with a large logFC between "lost" and "kept" droplets. These appear to be immune genes that have higher expression in the "lost" droplets.
+
+```{r}
+glimmaXY(
+  x = abundance, 
+  y = logFC,
+  xlab = "abundance",
+  ylab = "logFC",
+  counts = cbind(lost, kept),
+  groups = factor(c("lost", "kept")),
+  anno = cbind(
+    as.data.frame(rowData(b2.dbl)), 
+    data.frame(GeneID = rownames(b2.dbl), stringsAsFactors = FALSE)),
+  display.columns = c("Symbol", "ID"),
+  transform.counts = "none",
+  main = "lost vs. kept")
+```
+
+The increased immune gene expression in these droplets could indicate that there were a high proportion of immune-like doublets removed. More likely, however, is that these are doublets comprised of 2 different cell types. To further investigate this, we identify the two potential ‘source’ clusters that could give rise to the doublet clusters.
+
+The below figures shows the marker genes for the doublet clusters. We see that every gene detected in these clusters is also expressed in either of the two proposed source clusters in parentheses. We therefore conclude that these clusters are indeed largely comprised of doublets from two distinct cell types.
+
+```{r}
+dbl_out <- findDoubletClusters(b2.dbl, b2.dbl$label)
+rownames(b2.dbl) <- rowData(b2.dbl)$Symbol
+markers <- findMarkers(b2.dbl, b2.dbl$label, direction = "up")
+doublet_enriched_clusters <- c(5, 14, 16, 17, 19)
+col.label <- colorRampPalette(brewer.pal(11, "Paired"))(length(unique(b2.dbl$label)))
+names(col.label) <- levels(b2.dbl$label)
+heatmaps <- list()
+for (cluster in doublet_enriched_clusters) {
+  dbl_markers <- markers[[cluster]]
+  chosen <- rownames(dbl_markers)[dbl_markers$Top <= 5]
+  title <- paste0(
+    cluster,
+    " (",
+    dbl_out[cluster, "source1"],
+    ", ",
+    dbl_out[cluster, "source2"],
+    ")")
+  heatmaps[[cluster]] <- plotHeatmap(
+    b2.dbl,
+    order_columns_by = "label",
+    column_annotation_colors = list(label=col.label),
+    features = chosen,
+    center = TRUE,
+    zlim = c(-5, 5),
+    color = hcl.colors(101, "Blue-Red 3"),
+    main = title,
+    silent = TRUE,
+    fontsize = 5)
+}
+```
+
+## Doublet marker genes {.tabset}
+
+### 5
+
+```{r}
+heatmaps[[5]]
+```
+
+### 14
+
+```{r}
+heatmaps[[14]]
+```
+
+### 16
+
+```{r}
+heatmaps[[16]]
+```
+
+### 17
+
+```{r}
+heatmaps[[17]]
+```
+
+### 19
+
+```{r}
+heatmaps[[19]]
+```
+
+## Summary and re-processing
+
+We opt to remove the droplets in the doublet-enriched clusters. This removes 7,751 droplets, retaining 104,576 droplets for further analysis. 
+
+```{r}
+sce.2.processed <- b2.dbl[, keep]
+```
+
+```{r, eval=FALSE}
+dec.2 <- modelGeneVar(sce.2.processed, block=sce.2.processed$Sample)
+chosen.hvgs.2 <- getTopHVGs(dec.2, n=5000)
+
+set.seed(102)
+sce.2.processed <- fixedPCA(sce.2.processed, subset.row = chosen.hvgs.2, rank = 50, BPPARAM = BiocParallel::MulticoreParam(32))
+
+set.seed(231833)
+sce.2.processed <- runUMAP(sce.2.processed, dimred = "PCA", BPPARAM = BiocParallel::MulticoreParam(32))
+
+set.seed(1005)
+colLabels(sce.2.processed) <- clusterCells(
+  sce.2.processed,
+  use.dimred = "PCA",
+  BLUSPARAM = TwoStepParam(
+    first = KmeansParam(centers = ceiling(ncol(sce.2.processed) / 10)),
+    second = NNGraphParam(k = 5, BPPARAM = BiocParallel::MulticoreParam(32))))
+
+saveRDS(sce.2.processed, "output/sce_batch2_no_LONZA_processed_singlet.RDS")
+```
+
+```{r}
+sce.2.processed
+```
+
+# Batch 3
+
+```{r}
+b3 <- readRDS("output/sce_batch3_no_LONZA_processed.RDS")
+colLabels(b3) <- b3$quick.clust
+set.seed(10010103)
+
+b3.dbl <- scDblFinder(b3,clusters=colLabels(b3), samples="Sample", BPPARAM=MulticoreParam(8))
+```
+
+There are several clusters that are highly enriched in doublets.
+
+```{r, fig.cap="Breakdown of clusters."}
+ggcells(b3.dbl) +
+  geom_bar(aes(x = label, fill = scDblFinder.class),position = position_fill()) +
+  coord_flip() +
+  xlab("Cluster") +
+  ylab("Proportion") +
+  theme_cowplot(font_size = 12) +
+  scale_fill_brewer(palette="Set2")
+```
+
+```{r, fig.cap = "UMAP plot where each point is a cell coloured according to its scDblFinder() score."}
+plotUMAP(b3.dbl, colour_by="scDblFinder.score")
+```
+
+We can also extract explicit doublet calls for each cell based on the final threshold from the iterative process.
+
+```{r}
+table(b3.dbl$scDblFinder.class)
+```
+
+We check for cell type loss by looking for systematic differences in gene expression between the discarded and retained cells.
+```{r}
+keep <- b3.dbl$scDblFinder.class == "singlet"
+lost <- calculateAverage(counts(b3.dbl[, !keep]))
+kept <- calculateAverage(counts(b3.dbl)[, keep])
+
+logged <- edgeR::cpm(cbind(lost, kept), log = TRUE, prior.count = 2)
+logFC <- logged[, 1] - logged[, 2]
+abundance <- rowMeans(logged)
+```
+
+There are few genes with a large logFC between "lost" and "kept" droplets. We deem it safe to remove these doublets.
+
+```{r}
+glimmaXY(
+  x = abundance, 
+  y = logFC,
+  xlab = "abundance",
+  ylab = "logFC",
+  counts = cbind(lost, kept),
+  groups = factor(c("lost", "kept")),
+  anno = cbind(
+    as.data.frame(rowData(b3.dbl)), 
+    data.frame(GeneID = rownames(b3.dbl), stringsAsFactors = FALSE)),
+  display.columns = c("Symbol", "ID"),
+  transform.counts = "none",
+  main = "lost vs. kept")
+```
+
+The increased immune gene expression in these droplets could indicate that there were a high proportion of immune-like doublets removed. More likely, however, is that these are doublets comprised of 2 different cell types. To further investigate this, we identify the two potential ‘source’ clusters that could give rise to the doublet clusters.
+
+The below figures shows the marker genes for the doublet clusters. We see that every gene detected in these clusters is also expressed in either of the two proposed source clusters in parentheses. We therefore conclude that these clusters are indeed largely comprised of doublets from two distinct cell types.
+
+```{r}
+dbl_out <- findDoubletClusters(b3.dbl, b3.dbl$label)
+rownames(b3.dbl) <- rowData(b3.dbl)$Symbol
+markers <- findMarkers(b3.dbl, b3.dbl$label, direction = "up")
+doublet_enriched_clusters <- c(4,6,17,24,31,32)
+col.label <- colorRampPalette(brewer.pal(11, "Paired"))(length(unique(b3.dbl$label)))
+names(col.label) <- levels(b3.dbl$label)
+heatmaps <- list()
+for (cluster in doublet_enriched_clusters) {
+  dbl_markers <- markers[[cluster]]
+  chosen <- rownames(dbl_markers)[dbl_markers$Top <= 5]
+  title <- paste0(
+    cluster,
+    " (",
+    dbl_out[cluster, "source1"],
+    ", ",
+    dbl_out[cluster, "source2"],
+    ")")
+  heatmaps[[cluster]] <- plotHeatmap(
+    b3.dbl,
+    order_columns_by = "label",
+    column_annotation_colors = list(label=col.label),
+    features = chosen,
+    center = TRUE,
+    zlim = c(-5, 5),
+    color = hcl.colors(101, "Blue-Red 3"),
+    main = title,
+    silent = TRUE,
+    fontsize = 5)
+}
+```
+
+## Doublet marker genes {.tabset}
+
+### 4
+
+```{r}
+heatmaps[[4]]
+```
+
+### 6
+
+```{r}
+heatmaps[[6]]
+```
+
+### 17
+
+```{r}
+heatmaps[[17]]
+```
+
+### 24
+
+```{r}
+heatmaps[[24]]
+```
+
+### 31
+
+```{r}
+heatmaps[[31]]
+```
+
+### 32
+
+```{r}
+heatmaps[[32]]
+```
+
+
+## Summary and re-processing
+
+We opt to remove the droplets in the doublet-enriched clusters. This removes 7,433 droplets, retaining 91,296 droplets for further analysis. 
+
+```{r}
+sce.3.processed <- b3.dbl[, keep]
+```
+
+```{r, eval=FALSE}
+dec.3 <- modelGeneVar(sce.3.processed, block=sce.3.processed$Sample)
+chosen.hvgs.3 <- getTopHVGs(dec.3, n=5000)
+
+set.seed(103)
+sce.3.processed <- fixedPCA(sce.3.processed, subset.row = chosen.hvgs.3, rank = 50, BPPARAM = BiocParallel::MulticoreParam(32))
+
+set.seed(231834)
+sce.3.processed <- runUMAP(sce.3.processed, dimred = "PCA", BPPARAM = BiocParallel::MulticoreParam(32))
+
+set.seed(1006)
+colLabels(sce.3.processed) <- clusterCells(
+  sce.3.processed,
+  use.dimred = "PCA",
+  BLUSPARAM = TwoStepParam(
+    first = KmeansParam(centers = ceiling(ncol(sce.3.processed) / 10)),
+    second = NNGraphParam(k = 5, BPPARAM = BiocParallel::MulticoreParam(32))))
+
+saveRDS(sce.3.processed, "output/sce_batch3_no_LONZA_processed_singlet.RDS")
+```
+
+```{r}
+sce.3.processed
+```
+
+
+# Batch 4
+
+```{r}
+b4 <- readRDS("output/sce_batch4_no_LONZA_processed.RDS")
+colLabels(b4) <- b4$quick.clust
+set.seed(10010104)
+
+b4.dbl <- scDblFinder(b4,clusters=colLabels(b4), samples="Sample", BPPARAM=MulticoreParam(8))
+```
+
+There are several clusters that are highly enriched in doublets.
+
+```{r, fig.cap="Breakdown of clusters."}
+ggcells(b4.dbl) +
+  geom_bar(aes(x = label, fill = scDblFinder.class),position = position_fill()) +
+  coord_flip() +
+  xlab("Cluster") +
+  ylab("Proportion") +
+  theme_cowplot(font_size = 12) +
+  scale_fill_brewer(palette="Set2")
+```
+
+```{r, fig.cap = "UMAP plot where each point is a cell coloured according to its scDblFinder() score."}
+plotUMAP(b4.dbl, colour_by="scDblFinder.score")
+```
+
+We can also extract explicit doublet calls for each cell based on the final threshold from the iterative process.
+
+```{r}
+table(b4.dbl$scDblFinder.class)
+```
+
+We check for cell type loss by looking for systematic differences in gene expression between the discarded and retained cells.
+```{r}
+keep <- b4.dbl$scDblFinder.class == "singlet"
+lost <- calculateAverage(counts(b4.dbl[, !keep]))
+kept <- calculateAverage(counts(b4.dbl)[, keep])
+
+logged <- edgeR::cpm(cbind(lost, kept), log = TRUE, prior.count = 2)
+logFC <- logged[, 1] - logged[, 2]
+abundance <- rowMeans(logged)
+```
+
+There are few genes with a large logFC between "lost" and "kept" droplets. We deem it safe to remove these doublets.
+
+```{r}
+glimmaXY(
+  x = abundance, 
+  y = logFC,
+  xlab = "abundance",
+  ylab = "logFC",
+  counts = cbind(lost, kept),
+  groups = factor(c("lost", "kept")),
+  anno = cbind(
+    as.data.frame(rowData(b4.dbl)), 
+    data.frame(GeneID = rownames(b4.dbl), stringsAsFactors = FALSE)),
+  display.columns = c("Symbol", "ID"),
+  transform.counts = "none",
+  main = "lost vs. kept")
+```
+
+The increased immune gene expression in these droplets could indicate that there were a high proportion of immune-like doublets removed. More likely, however, is that these are doublets comprised of 2 different cell types. To further investigate this, we identify the two potential ‘source’ clusters that could give rise to the doublet clusters.
+
+The below figures shows the marker genes for the doublet clusters. We see that every gene detected in these clusters is also expressed in either of the two proposed source clusters in parentheses. We therefore conclude that these clusters are indeed largely comprised of doublets from two distinct cell types.
+
+```{r}
+dbl_out <- findDoubletClusters(b4.dbl, b4.dbl$label)
+rownames(b4.dbl) <- rowData(b4.dbl)$Symbol
+markers <- findMarkers(b4.dbl, b4.dbl$label, direction = "up")
+doublet_enriched_clusters <- c(6,7,15,20,21,23)
+col.label <- colorRampPalette(brewer.pal(11, "Paired"))(length(unique(b4.dbl$label)))
+names(col.label) <- levels(b4.dbl$label)
+heatmaps <- list()
+for (cluster in doublet_enriched_clusters) {
+  dbl_markers <- markers[[cluster]]
+  chosen <- rownames(dbl_markers)[dbl_markers$Top <= 5]
+  title <- paste0(
+    cluster,
+    " (",
+    dbl_out[cluster, "source1"],
+    ", ",
+    dbl_out[cluster, "source2"],
+    ")")
+  heatmaps[[cluster]] <- plotHeatmap(
+    b4.dbl,
+    order_columns_by = "label",
+    column_annotation_colors = list(label=col.label),
+    features = chosen,
+    center = TRUE,
+    zlim = c(-5, 5),
+    color = hcl.colors(101, "Blue-Red 3"),
+    main = title,
+    silent = TRUE,
+    fontsize = 5)
+}
+```
+
+## Doublet marker genes {.tabset}
+
+### 6
+
+```{r}
+heatmaps[[6]]
+```
+
+### 7
+
+```{r}
+heatmaps[[7]]
+```
+
+### 15
+
+```{r}
+heatmaps[[15]]
+```
+
+### 20
+
+```{r}
+heatmaps[[20]]
+```
+
+### 21
+
+```{r}
+heatmaps[[21]]
+```
+
+### 23
+
+```{r}
+heatmaps[[23]]
+```
+
+
+## Summary and re-processing
+
+We opt to remove the droplets in the doublet-enriched clusters. This removes 8,360 droplets, retaining 103,868 droplets for further analysis. 
+
+```{r}
+sce.4.processed <- b4.dbl[, keep]
+```
+
+```{r, eval=FALSE}
+dec.4 <- modelGeneVar(sce.4.processed, block=sce.4.processed$Sample)
+chosen.hvgs.4 <- getTopHVGs(dec.4, n=5000)
+
+set.seed(104)
+sce.4.processed <- fixedPCA(sce.4.processed, subset.row = chosen.hvgs.4, rank = 50, BPPARAM = BiocParallel::MulticoreParam(32))
+
+set.seed(231835)
+sce.4.processed <- runUMAP(sce.4.processed, dimred = "PCA", BPPARAM = BiocParallel::MulticoreParam(32))
+
+set.seed(1007)
+colLabels(sce.4.processed) <- clusterCells(
+  sce.4.processed,
+  use.dimred = "PCA",
+  BLUSPARAM = TwoStepParam(
+    first = KmeansParam(centers = ceiling(ncol(sce.4.processed) / 10)),
+    second = NNGraphParam(k = 5, BPPARAM = BiocParallel::MulticoreParam(32))))
+
+saveRDS(sce.4.processed, "output/sce_batch4_no_LONZA_processed_singlet.RDS")
+```
+
+```{r}
+sce.4.processed
+```

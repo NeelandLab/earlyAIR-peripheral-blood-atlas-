@@ -1,0 +1,248 @@
+---
+title: "Dataset integration without LONZA samples"
+author:
+  - name: Mei Du
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    code_folding: hide
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning=FALSE, message=FALSE)
+library(batchelor)
+library(scater)
+library(scran)
+library(tidyverse)
+library(bluster)
+# remotes::install_version("matrixStats","1.1.0")
+
+b1 <- readRDS("output/sce_batch1_no_LONZA_processed_singlet.RDS")
+b2 <- readRDS("output/sce_batch2_no_LONZA_processed_singlet.RDS")
+b3 <- readRDS("output/sce_batch3_no_LONZA_processed_singlet.RDS")
+b4 <- readRDS("output/sce_batch4_no_LONZA_processed_singlet.RDS")
+```
+
+# No correction
+
+Before performing correction, it is worth seeing if there are any batch effects. Each cluster should consist of cells from every sample and batch. There doesn't appear to be obvious batch effects. 
+
+```{r,eval=FALSE}
+quick.corrected <- quickCorrect(b1, b2, b3, b4,
+                                PARAM= NoCorrectParam(),
+                                hvg.args = list(n = 5000))
+quick.sce <- quick.corrected$corrected
+set.seed(0010101010)
+quick.sce <- fixedPCA(
+  quick.sce,
+  subset.row = quick.corrected$hvgs,
+  assay.type = "merged",
+  BSPARAM = BiocSingular::FastAutoParam())
+set.seed(1810)
+colLabels(quick.sce) <- clusterCells(
+  quick.sce,
+  use.dimred = "PCA",
+  BLUSPARAM = TwoStepParam(
+    first = KmeansParam(centers = ceiling(ncol(quick.sce) / 30)),
+    second = NNGraphParam(k = 10, BPPARAM = BiocParallel::MulticoreParam(32))))
+# Warning message:
+# did not converge in 10 iterations 
+quick.sce$sample <- c(b1$Sample, b2$Sample, b3$Sample, b4$Sample)
+saveRDS(quick.sce, "output/sce.uncorrected_no_LONZA.RDS")
+```
+
+```{r, fig.cap="Number of cells per batch and sample per cluster with no correction.", fig.width=13,fig.height=10}
+quick.sce <- readRDS("output/sce.uncorrected_no_LONZA.RDS")
+label_colours <- setNames(
+palette.colors(nlevels(colLabels(quick.sce)), "Polychrome 36"),
+levels(colLabels(quick.sce)))
+
+colData(quick.sce)$batch_sample <- paste0(quick.sce$batch, "_", quick.sce$sample)
+plotColData(quick.sce, "batch_sample", "label", colour_by = "label") +
+  scale_colour_manual(values = label_colours) +
+  guides(colour = "none") +
+  xlab("Cluster") 
+```
+
+
+# MNN correction
+
+To combine data across multiple batches for downstream analysis, we must correct for batch effects. We use the `batchelor::quickCorrect()` to compute corrected values across the objects. This performs all the steps to set up the data for correction (intersecting gene features, re-normalising and log-transforming, modelling per-gene variances and identifying highly variable genes), and then applies the correction algorithm of choice. We use MNN correction.
+
+```{r,eval=FALSE}
+# quickCorrect isn't working, do manually
+# quick.corrected <- quickCorrect(b1, b2, b3, b4,
+#                                 hvg.args = list(n = 5000), # feature selection
+#                                 PARAM=FastMnnParam(d=50,k=20,BSPARAM=BiocSingular::RandomParam()), 
+#                                 BPPARAM = BiocParallel::MulticoreParam(16))
+
+# rescale each batch to adjust for differences in sequencing depth between batches
+rescaled <- multiBatchNorm(b1, b2, b3, b4, BPPARAM = BiocParallel::MulticoreParam(8))
+b1 <- rescaled[[1]]
+b2 <- rescaled[[2]]
+b3 <- rescaled[[3]]
+b4 <- rescaled[[4]]
+
+# feature selection 
+dec.1 <- modelGeneVar(b1)
+dec.2 <- modelGeneVar(b2)
+dec.3 <- modelGeneVar(b3)
+dec.4 <- modelGeneVar(b4)
+
+combined.dec <- combineVar(dec.1, dec.2, dec.3, dec.4)
+chosen <- combined.dec$bio > 0
+
+# MNN correction
+set.seed(1000101001)
+quick.corrected <- fastMNN(b1, b2, b3, b4, d=50, k=20, subset.row=chosen,
+    BSPARAM=BiocSingular::RandomParam(deferred=TRUE),
+    BPPARAM = BiocParallel::MulticoreParam(16))
+
+# rowData(b3) <- rowData(b1) # fix cbind error
+# rowData(b4) <- rowData(b1)
+
+quick.sce <- cbind(b1,b2,b3,b4)
+reducedDim(quick.sce, "corrected") <- reducedDim(quick.corrected, "corrected")
+quick.sce$batch <- quick.corrected$batch
+metadata(quick.sce)$merge.info <- metadata(quick.corrected)$merge.info
+```
+
+```{r}
+quick.sce <- readRDS("output/sce.corrected.clustered_no_LONZA.RDS")
+quick.sce
+```
+
+The MNN algorithm returns two sets of corrected values for use in downstream analyses:
+
+* corrected: ‘Batch-corrected principal components’
+* reconstructed: ‘Batch-corrected expression values’
+
+The corrected data contains the low-dimensional corrected coordinates for all cells, which we will use in place of the PCs in our downstream analyses. The reconstructed data contains the corrected expression values for each gene in each cell, obtained by projecting the low-dimensional coordinates in corrected back into gene expression space, used for visualisation only.
+
+```{r,eval=FALSE}
+set.seed(00101010)
+quick.sce <- runTSNE(quick.sce, dimred="corrected", num_threads=8) # dimensionality reduction
+quick.sce <- runUMAP(quick.sce, dimred = "corrected", BPPARAM = BiocParallel::MulticoreParam(8))
+saveRDS(quick.sce,"output/sce.corrected_no_LONZA.RDS")
+```
+
+Clusters appear to contain cells from all batches, suggesting the correction was successful.
+
+```{r,fig.cap="t-SNE plot of the datasets after MNN correction with quickCorrect(). Each point is a cell that is coloured according to its batch of origin."}
+quick.sce$batch <- factor(quick.sce$batch)
+plotTSNE(quick.sce, colour_by="batch")
+```
+
+
+# Correction diagnostics
+
+Summary of cluster information. As the SNN graph is large, we use `igraph::cluster_louvain` instead of `igraph::cluster_walktrap`. 
+
+We can visualise clustering at different resolutions with `clustree`. The size indicates the number of cells in the cluster. We choose a resolution of 0.3 as the clustering tree becomes messier with increasing resolution after 0.3 suggesting over-clustering.
+
+```{r,eval=FALSE}
+snn.gr <- buildSNNGraph(quick.sce, use.dimred="corrected",BPPARAM=BiocParallel::MulticoreParam(32))
+clusters_list <- lapply(seq(0.1,1,0.1), function(res) {
+  clusters <- igraph::cluster_louvain(snn.gr, resolution = res) # cluster_walktrap did not finish even with several hours and 400GB+ memory
+  data.frame(resolution = res, cluster = clusters$membership)
+}) # apply Louvain clustering with different resolutions and store results
+clusters_df <- bind_rows(clusters_list)
+clusters_pivot <- clusters_df %>%
+  pivot_wider(names_from = resolution, values_from = cluster, names_prefix = "res_")
+
+colData(quick.sce) <- cbind(colData(quick.sce),as.data.frame(lapply(clusters_pivot, unlist))) # add clustering results to metadata
+quick.sce$Sex <- c(b1$Sex, b2$Sex, b3$Sex, b4$Sex)
+rowData(quick.sce)$Chr <- rowData(b1)$Chr
+rowData(quick.sce)$ID <- rowData(b1)$ID
+rowData(quick.sce)$Symbol <- rowData(b1)$Symbol
+saveRDS(quick.sce, "output/sce.corrected.clustered_no_LONZA.RDS")
+```
+
+```{r, fig.height = 8, fig.width=9}
+library(clustree)
+clustree(sce.clust, prefix="res_")
+```
+
+We can see that clusters indeed contain cells from all batches. 
+
+```{r}
+tab.mnn <- table(Cluster=sce.clust$res_0.3, Batch=sce.clust$batch)
+knitr::kable(tab.mnn, row.names=TRUE, caption="Number of cells per batch per cluster")
+knitr::kable(table(Cluster=sce.clust$res_0.3, Sample=factor(sce.clust$Sample, levels=unique(sce.clust$Sample))), row.names=TRUE, caption="Number of cells per sample per cluster") %>% kableExtra::kable_styling(latex_options = "scale_down") %>% kableExtra::scroll_box(width = "100%")
+```
+
+```{r, fig.cap="Number of cells per batch and sample per cluster in the MNN-corrected data.", fig.width=13,fig.height=10}
+sce.clust$res_0.3 <- as.factor(sce.clust$res_0.3)
+label_colours <- setNames(
+  palette.colors(nlevels(sce.clust$res_0.3), "Polychrome 36"),
+  levels(sce.clust$res_0.3))
+
+colData(sce.clust)$batch_sample <- paste0(sce.clust$batch, "_", sce.clust$Sample)
+
+plotColData(sce.clust, "batch_sample", "res_0.3", colour_by = "res_0.3") +
+  guides(colour = "none") +
+  xlab("Cluster") +
+  scale_colour_manual(values = label_colours)
+```
+
+
+```{r, fig.cap="Proportions of samples per cluster in the MNN-corrected data.", fig.width=13,fig.height=10}
+library(cowplot)
+rownames(colData(sce.clust)) <- paste0(sce.clust$batch,"_",rownames(colData(sce.clust)))
+ ggcells(sce.clust) +
+  geom_bar(
+    aes(x = batch_sample, fill = res_0.3),
+    position = position_fill(reverse = TRUE)) +
+  coord_flip() +
+  xlab("Cluster") +
+  ylab("Proportion of cells") +
+  theme_cowplot() +
+  guides(colour = "none") 
+```
+
+We quantify the degree of mixing across batches to test each cluster for imbalances in the contribution from each batch by computing the variance in the log-normalised abundances across batches. A highly variable cluster has large relative differences in cell abundance across batches, which may be an indicator for incomplete batch correction, or could be caused by genuinely batch-specific populations. The most variable clusters do not appear to be overly batch-specific.
+
+```{r}
+rv <- clusterAbundanceVar(tab.mnn)
+
+# Also printing the percentage of cells in each cluster in each batch:
+percent <- t(t(tab.mnn)/colSums(tab.mnn)) * 100 
+df <- data.frame(Batch=unclass(percent), var=rv)
+df[order(df$var, decreasing=TRUE),]
+```
+
+Proportion of variance within each batch lost during MNN correction at each merge step (row). The proportions are small, indicating that correction did not remove genuine biological heterogeneity.
+
+```{r}
+var_loss <- metadata(sce.clust)$merge.info$lost.var
+rownames(var_loss) <- sprintf("merge_%d", seq_len(nrow(var_loss)))
+knitr::kable(
+  100 * var_loss,
+  digits = 1,
+  caption = "Percentage of estimated biological variation lost within each donor at each step of the auto merge. Ideally, all these values should be small (e.g., < 10%).")
+```
+
+<!-- The variance in differences in gene expression between batches.  A small variance indicates that the correction had little effect - either there was no batch effect, or any batch effect was simply a constant shift across all cells. Looking at the gene with the biggest variance across clusters in each batch shows similar patterns of expression, so there doesn't appear to be batch-related differences. -->
+
+<!-- ```{r} -->
+<!-- # vars <- mnnDeltaVariance(b1,b2,b3,b4, pairs=metadata(sce.clust)$merge.info$pairs, BPPARAM=BiocParallel::MulticoreParam(32)) -->
+<!-- # saveRDS(vars, "output/vars.RDS") -->
+<!-- vars <- readRDS("output/vars.RDS") -->
+<!-- vars[order(vars$adjusted, decreasing=TRUE),] -->
+<!-- top <- rownames(vars)[order(vars$adjusted, decreasing=TRUE)[1]] -->
+
+<!-- # check clusters -->
+<!-- gridExtra::grid.arrange( -->
+<!--     plotExpression(b1, x="quick.clust", features=top) , -->
+<!--     plotExpression(b3, x="quick.clust", features=top) , -->
+<!--     plotExpression(b4, x="quick.clust", features=top) , -->
+<!--     ncol=2 -->
+<!-- ) -->
+<!-- ``` -->
+
+
+

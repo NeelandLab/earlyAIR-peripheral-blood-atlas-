@@ -1,0 +1,807 @@
+---
+title: "Pre-processing without LONZA samples"
+author:
+  - name: Mei Du
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    code_folding: hide
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning=FALSE, message=FALSE)
+library(DropletUtils)
+library(readxl)
+library(tidyverse)
+library(DT)
+library(biomaRt)
+# devtools::install_version("dbplyr", version = "2.3.4") # downgrade to prevent biomaRt error
+library(scuttle)
+library(scater)
+# remove.packages("Matrix")
+# remove.packages("irlba")
+# remotes::install_version("Matrix", version = "1.6-3")
+# install.packages("irlba",type="source", dependencies=T)
+# restart R session
+# BiocManager::install("scran",force=TRUE)
+# remotes::install_version("uwot","0.1.16") # downgrade to prevent scater error
+library(scran)
+```
+This is an additional report of pre-processing without the LONZA samples, after the decision was made to exclude them due to biases seen clustering.
+
+# Set up data
+
+We first construct SingleCellExperiment objects from the Cell Ranger counts. The Cell Ranger `multi` pipeline for 10x Flex provides counts for each sample, so demultiplexing is not needed.
+
+```{r}
+metadata <- read_xlsx("data/earlyAIR_accelerator_award_metadata.xlsx")
+metadata %>% dplyr::select(ID, age, sex) %>% datatable(caption="Sample information")
+```
+
+```{r,eval=FALSE}
+aggregate_samples <- function(x) {
+  list <- list()
+  metadata <- metadata[metadata$batch==x,]
+  for (i in 1:nrow(metadata)) {
+    list[[i]] <- read10xCounts(paste0("/group/tran3/mdu/projects/earlyAIR/cellranger/cellranger/batch", metadata[i,"batch"],"/outs/per_sample_outs/", metadata[i,"ID"],"/count/sample_filtered_feature_bc_matrix"))
+  colData(list[[i]])[,"Sample"] <- as.character(metadata[i,"ID"])
+  colData(list[[i]])[,"Age"] <- as.numeric(metadata[i,"age"])
+  colData(list[[i]])[,"Sex"] <- as.character(metadata[i,"sex"])
+}
+  sce <- do.call(cbind, list)
+}
+sce.1 <- aggregate_samples(1)
+sce.2 <- aggregate_samples(2)
+sce.3 <- aggregate_samples(3)
+sce.4 <- aggregate_samples(4)
+```
+
+We remove the LONZA samples.
+
+```{r,include=FALSE}
+sce.1 <- readRDS("data/sce_batch1.RDS")
+sce.2 <- readRDS("data/sce_batch2.RDS")
+sce.3 <- readRDS("data/sce_batch3.RDS")
+sce.4 <- readRDS("data/sce_batch4.RDS")
+
+sce.1 <- sce.1[,colData(sce.1)$Sample!="LONZA_1"]
+sce.2 <- sce.2[,colData(sce.2)$Sample!="LONZA_2"]
+sce.3 <- sce.3[,colData(sce.3)$Sample!="LONZA_3"]
+sce.4 <- sce.4[,colData(sce.4)$Sample!="LONZA_4"]
+
+table(c(colData(sce.1)$Sample, colData(sce.2)$Sample, colData(sce.3)$Sample, colData(sce.4)$Sample))
+```
+
+## Gene annotation
+
+We add chromosome names to the gene table. We also identify mitochondrial genes.
+
+```{r}
+# mart <- useMart("ensembl", dataset = "hsapiens_gene_ensembl")
+mart <- readRDS("data/mart.RDS")
+chr <- biomaRt::select(mart, keys=rowData(sce.4)$ID, keytype="ensembl_gene_id",columns=c("ensembl_gene_id","chromosome_name"))
+
+rowData(sce.1)[rowData(sce.1)$ID %in% chr$ensembl_gene_id,"Chr"] <- chr$chromosome_name
+rowData(sce.2)[rowData(sce.2)$ID %in% chr$ensembl_gene_id,"Chr"] <- chr$chromosome_name
+rowData(sce.3)[rowData(sce.3)$ID %in% chr$ensembl_gene_id,"Chr"] <- chr$chromosome_name
+rowData(sce.4)[rowData(sce.4)$ID %in% chr$ensembl_gene_id,"Chr"] <- chr$chromosome_name
+
+mito_set <- rownames(sce.4)[which(rowData(sce.4)$Chr %in% c("MT","Mt"))]
+# ribo_set <- grep("^Rp(l|s)|RP", rownames(sce.4), value = TRUE)
+```
+
+
+We perform quality control and normalisation on each batch separately. Trying an adaptive threshold approach, we identify cells that are outliers based on the median absolute deviation (MAD) from the median value of each metric across all cells, rather than arbitrarily setting custom thresholds. By default, we consider a value to be an outlier if it is more than 3 MADs from the median in the problematic direction. This is loosely motivated by the fact that such a filter will retain 99% of non-outlier values that follow a normal distribution. There is an assumption here that most of the dataset is of high quality.
+
+# Batch 1
+
+A cell that is an outlier for any of these metrics is considered to be of low quality and discarded. This is captured in the `discard` column, which can be used for later filtering.
+
+```{r}
+is.mito <- rownames(sce.1) %in% mito_set
+sce.1 <- addPerCellQCMetrics(sce.1, subsets=list(Mito=is.mito))
+qc.stats.1 <- perCellQCFilters(sce.1, sub.fields="subsets_Mito_percent") 
+colData(sce.1) <- cbind(colData(sce.1), qc.stats.1)
+colSums(as.matrix(qc.stats.1))
+summary(qc.stats.1$discard)
+```
+
+## Diagnostic plots
+
+```{r, fig.cap = "Distribution of QC metrics for each sample. Each point represents a cell and is colored according to whether it was discarded, respectively.", fig.height=8}
+gridExtra::grid.arrange(
+  plotColData(sce.1, x="Sample", y="sum", colour_by="discard", other_fields="Sample") + scale_y_log10() + ggtitle("Total count") + theme(axis.text.x = element_text(angle=45, hjust=1)),
+  plotColData(sce.1, x="Sample", y="detected", colour_by="discard", other_fields="Sample") + scale_y_log10() + ggtitle("Detected features") + theme(axis.text.x = element_text(angle=45, hjust=1)),
+  plotColData(sce.1, x="Sample", y="subsets_Mito_percent", colour_by="discard", other_fields="Sample") + ggtitle("Mito percent") + theme(axis.text.x = element_text(angle=45, hjust=1)),
+  ncol=1
+)
+```
+
+It is also valuable to examine how the other QC metrics behave with respect to each other. Generally, they will be in rough agreement, i.e. cells with low total counts will also have low numbers of expressed features and mitochondrial proportions. This is also to confirm that there are no high-quality cells with both large total counts and large mitochondrial counts that happen to be highly metabolically active (e.g., hepatocytes). Clear discrepancies may correspond to technical differences between batches of cells or genuine biological differences in RNA content.
+
+```{r, fig.cap="Behaviour of each QC metric compared to the total number of expressed features. Each point represents a cell in the dataset."}
+gridExtra::grid.arrange(
+  plotColData(sce.1, x="detected",y="sum",colour_by="discard") + 
+    xlab("Number of expressed genes") + 
+    ylab("Library size"), 
+  plotColData(sce.1, x="sum",y="subsets_Mito_percent",colour_by="discard") +
+    xlab("Library size") + 
+    ylab("Mitochondrial proportion (%)"), ncol=2)
+```
+
+## Removing low-quality cells
+
+Once low-quality cells have been identified, we can choose to either remove them or mark them. Removal is the most straightforward option. We subset the `SingleCellExperiment` object for downstream analysis. Once the initial analysis is done, and if there are any concerns about discarded cell types, a more thorough re-analysis can be performed where the low-quality cells are only marked.
+
+```{r}
+sce.1.filtered <- sce.1[,!qc.stats.1$discard]
+```
+
+## Checking for removal of biologically relevant subpopulations
+
+We can diagnose cell type loss by looking for systematic differences in gene expression between the discarded and retained cells. If the discarded pool is enriched for a certain cell type, we should observe increased expression of the corresponding marker genes.
+
+```{r}
+lost <- calculateAverage(counts(sce.1)[, qc.stats.1$discard])
+kept <- calculateAverage(counts(sce.1.filtered))
+
+logged <- edgeR::cpm(cbind(lost, kept), log = TRUE, prior.count = 2)
+logFC <- logged[, 1] - logged[, 2]
+abundance <- rowMeans(logged)
+
+is_mito <- rownames(sce.1) %in% mito_set
+```
+
+The systematically upregulated genes are mitochondrial transcripts (blue). This suggests that the QC step did not inadvertently filter out an entire biologically relevant subpopulation.
+
+```{r, fig.cap="Log-fold change in expression in the discarded cells compared to the retained cells. Each point represents a gene with mitochondrial transcripts in blue. Dashed red lines indicate |logFC|=1"}
+plot(
+  abundance,
+  logFC,
+  xlab = "Average count",
+  ylab = "Log-FC (lost/kept)",
+  pch = 16)
+points(
+  abundance[is_mito],
+  logFC[is_mito],
+  col = "dodgerblue",
+  pch = 16,
+  cex = 1)
+abline(h = c(-1, 1), col = "red", lty = 2)
+```
+
+## Normalisation by deconvolution
+
+We use scaling normalisation, where all counts for each cell are divided by a cell-specific scaling factor, often called a "size factor". The size factor for each cell represents the estimate of the relative bias in that cell, so division of its counts by its size factor should remove that bias. The resulting "normalized expression values" can then be used for downstream analyses such as clustering and dimensionality reduction.
+
+We pool counts from many cells to increase the size of the counts for accurate size factor estimation. Pool-based size factors are then "deconvolved" into cell-based factors for normalization of each cell's expression profile, performed using the `scran::calculateSumFactors()`. We check that the size factors are roughly aligned with the total library sizes, indicating that they are capturing similar technical biases in sequencing depth and capture efficiency. Deviations from the diagonal correspond to composition biases due to differential expression between cell sub-populations.
+
+```{r,eval=FALSE}
+set.seed(100)
+clust.1 <- quickCluster(sce.1.filtered, BPPARAM=BiocParallel::MulticoreParam(32))
+sce.1.filtered$quick.clust <- clust.1
+sce.1.filtered <- computeSumFactors(sce.1.filtered, cluster=clust.1, BPPARAM=BiocParallel::MulticoreParam(32))
+```
+
+```{r}
+sce.1.filtered <- readRDS("output/sce_batch1_no_LONZA_processed.RDS")
+summary(sizeFactors(sce.1.filtered))
+```
+
+```{r, fig.cap = "Size factors from deconvolution, plotted against library sizes for all cells in each sample. Axes are shown on a log-scale.", results=FALSE}
+xlim <- c(0.1, max(sce.1.filtered$sum) / 1e3)
+ylim <- range(sizeFactors(sce.1.filtered))
+par(mfrow = c(2, 2))
+lapply(levels(factor(sce.1.filtered$Sample)), function(s) {
+  sce <- sce.1.filtered[, sce.1.filtered$Sample == s]
+  plot(
+    x = sce$sum / 1e3,
+    y = sizeFactors(sce),
+    log = "xy",
+    xlab = "Library size (thousands)",
+    ylab = "Size factor",
+    xlim = xlim,
+    ylim = ylim,
+    main = s,
+    pch = 16,
+    cex = 0.5)
+})
+```
+
+We compute normalised expression counts for each cell using the size factors.
+
+```{r,eval=FALSE}
+sce.1.filtered <- logNormCounts(sce.1.filtered, BPPARAM=BiocParallel::MulticoreParam(32))
+```
+
+```{r}
+assayNames(sce.1.filtered)
+```
+
+## Feature selection
+
+We fit a trend to the variance with respect to abundance across all genes and then decompose the estimated variation into ‘technical’ and ‘biological’ components. The fitted value of the trend at any given gene’s abundance represents an estimate of its uninteresting variation (plus a low level level of “uninteresting” biological variation), which we call the technical component. To account for sample-specific variation, we perform this trend fitting and variance decomposition separately for each sample and expect there to be only minor differences between trends. We retain the top 1000 highly variable genes for downstream analysis. This is an arbitrary number and does not matter much here as feature selection will be performed again after integration.
+
+```{r, eval=FALSE}
+dec.1 <- modelGeneVar(sce.1.filtered, block = sce.1.filtered$Sample, BPPARAM=BiocParallel::MulticoreParam(32))
+chosen.hvgs.1 <- getTopHVGs(dec.1, n=1000)
+saveRDS(dec.1, "output/hvgs_batch1_no_LONZA.RDS")
+```
+
+```{r,fig.cap="Variance in the data set as a function of the mean after blocking on sample. Each plot represents the results for a single sample. Each point represents a gene while the blue line represents the trend fitted to all genes."}
+par(mfrow=c(2,2))
+dec.1 <- readRDS("output/hvgs_batch1_no_LONZA.RDS")
+blocked.stats <- dec.1$per.block
+for (i in colnames(blocked.stats)) {
+    current <- blocked.stats[[i]]
+    plot(current$mean, current$total, main=i, pch=16, cex=0.5,
+        xlab="Mean of log-expression", ylab="Variance of log-expression")
+    curfit <- metadata(current)
+    curve(curfit$trend(x), col='dodgerblue', add=TRUE, lwd=2)
+}
+```
+
+## Dimensionality reduction
+
+We perform PCA on the log-normalized expression values of the chosen HVGs and visualise the dataset in a UMAP plot.
+ 
+```{r,eval=FALSE}
+set.seed(101)
+sce.1.filtered <- fixedPCA(sce.1.filtered, subset.row = chosen.hvgs.1, rank = 50, BPPARAM = BiocParallel::MulticoreParam(32))
+
+set.seed(231832)
+sce.1.filtered <- runUMAP(sce.1.filtered, dimred = "PCA", BPPARAM = BiocParallel::MulticoreParam(32))
+```
+
+```{r, fig.cap="UMAP plot of the dataset. Each point represents a cell and is coloured by sample with each panel highlighting cells from a particular sample.", fig.height=16, fig.width=16}
+umap_df <- makePerCellDF(sce.1.filtered)
+bg <- dplyr::select(umap_df, -Sample)
+ggplot(aes(x = UMAP.1, y = UMAP.2), data = umap_df) +
+  geom_point(data = bg, colour = scales::alpha("grey", 0.5), size = 0.125) +
+  geom_point(aes(colour = Sample), alpha = 1, size = 0.25) +
+  theme_light() + 
+  theme(strip.text.x = element_text(size = 12)) +
+  xlab("Dimension 1") +
+  ylab("Dimension 2") +
+  facet_wrap(~ Sample, ncol = 4) +
+  guides(colour = "none")
+```
+
+```{r, include=FALSE, eval=FALSE}
+saveRDS(sce.1.filtered, "output/sce_batch1_no_LONZA_processed.RDS")
+```
+
+# Batch 2
+
+A cell that is an outlier for any of these metrics is considered to be of low quality and discarded. This is captured in the `discard` column, which can be used for later filtering.
+
+```{r}
+is.mito <- rownames(sce.2) %in% mito_set
+sce.2 <- addPerCellQCMetrics(sce.2, subsets=list(Mito=is.mito))
+qc.stats.2 <- perCellQCFilters(sce.2, sub.fields="subsets_Mito_percent") 
+colData(sce.2) <- cbind(colData(sce.2), qc.stats.2)
+colSums(as.matrix(qc.stats.2))
+summary(qc.stats.2$discard)
+```
+
+## Diagnostic plots
+
+```{r, fig.cap = "Distribution of QC metrics for each sample. Each point represents a cell and is colored according to whether it was discarded, respectively.", fig.height=8}
+gridExtra::grid.arrange(
+  plotColData(sce.2, x="Sample", y="sum", colour_by="discard", other_fields="Sample") + scale_y_log10() + ggtitle("Total count") + theme(axis.text.x = element_text(angle=45, hjust=1)),
+  plotColData(sce.2, x="Sample", y="detected", colour_by="discard", other_fields="Sample") + scale_y_log10() + ggtitle("Detected features") + theme(axis.text.x = element_text(angle=45, hjust=1)),
+  plotColData(sce.2, x="Sample", y="subsets_Mito_percent", colour_by="discard", other_fields="Sample") + ggtitle("Mito percent") + theme(axis.text.x = element_text(angle=45, hjust=1)),
+  ncol=1
+)
+```
+
+It is also valuable to examine how the other QC metrics behave with respect to each other. Generally, they will be in rough agreement, i.e. cells with low total counts will also have low numbers of expressed features and mitochondrial proportions. This is also to confirm that there are no high-quality cells with both large total counts and large mitochondrial counts that happen to be highly metabolically active (e.g., hepatocytes). Clear discrepancies may correspond to technical differences between batches of cells or genuine biological differences in RNA content.
+
+```{r, fig.cap="Behaviour of each QC metric compared to the total number of expressed features. Each point represents a cell in the dataset."}
+gridExtra::grid.arrange(
+  plotColData(sce.2, x="detected",y="sum",colour_by="discard") + 
+    xlab("Number of expressed genes") + 
+    ylab("Library size"), 
+  plotColData(sce.2, x="sum",y="subsets_Mito_percent",colour_by="discard") +
+    xlab("Library size") + 
+    ylab("Mitochondrial proportion (%)"), ncol=2)
+```
+
+## Removing low-quality cells
+
+Once low-quality cells have been identified, we can choose to either remove them or mark them. Removal is the most straightforward option. We subset the `SingleCellExperiment` object for downstream analysis. Once the initial analysis is done, and if there are any concerns about discarded cell types, a more thorough re-analysis can be performed where the low-quality cells are only marked.
+
+```{r}
+sce.2.filtered <- sce.2[,!qc.stats.2$discard]
+```
+
+## Checking for removal of biologically relevant subpopulations
+
+We can diagnose cell type loss by looking for systematic differences in gene expression between the discarded and retained cells. If the discarded pool is enriched for a certain cell type, we should observe increased expression of the corresponding marker genes.
+
+```{r}
+lost <- calculateAverage(counts(sce.2)[, qc.stats.2$discard])
+kept <- calculateAverage(counts(sce.2.filtered))
+
+logged <- edgeR::cpm(cbind(lost, kept), log = TRUE, prior.count = 2)
+logFC <- logged[, 1] - logged[, 2]
+abundance <- rowMeans(logged)
+
+is_mito <- rownames(sce.2) %in% mito_set
+```
+
+The systematically upregulated genes are mitochondrial transcripts (blue). This suggests that the QC step did not inadvertently filter out an entire biologically relevant subpopulation.
+
+```{r, fig.cap="Log-fold change in expression in the discarded cells compared to the retained cells. Each point represents a gene with mitochondrial transcripts in blue. Dashed red lines indicate |logFC|=1"}
+plot(
+  abundance,
+  logFC,
+  xlab = "Average count",
+  ylab = "Log-FC (lost/kept)",
+  pch = 16)
+points(
+  abundance[is_mito],
+  logFC[is_mito],
+  col = "dodgerblue",
+  pch = 16,
+  cex = 1)
+abline(h = c(-1, 1), col = "red", lty = 2)
+```
+
+## Normalisation by deconvolution
+
+We use scaling normalisation, where all counts for each cell are divided by a cell-specific scaling factor, often called a "size factor". The size factor for each cell represents the estimate of the relative bias in that cell, so division of its counts by its size factor should remove that bias. The resulting "normalized expression values" can then be used for downstream analyses such as clustering and dimensionality reduction.
+
+We pool counts from many cells to increase the size of the counts for accurate size factor estimation. Pool-based size factors are then "deconvolved" into cell-based factors for normalization of each cell's expression profile, performed using the `scran::calculateSumFactors()`. We check that the size factors are roughly aligned with the total library sizes, indicating that they are capturing similar technical biases in sequencing depth and capture efficiency. Deviations from the diagonal correspond to composition biases due to differential expression between cell sub-populations.
+
+```{r,eval=FALSE}
+set.seed(100)
+clust.2 <- quickCluster(sce.2.filtered, BPPARAM=BiocParallel::MulticoreParam(32))
+sce.2.filtered$quick.clust <- clust.2
+sce.2.filtered <- computeSumFactors(sce.2.filtered, cluster=clust.2, BPPARAM=BiocParallel::MulticoreParam(8))
+# saveRDS(sce.2.filtered,"output/sce_batch2_filtered.RDS")
+```
+
+```{r}
+sce.2.filtered <- readRDS("output/sce_batch2_no_LONZA_processed.RDS")
+summary(sizeFactors(sce.2.filtered))
+```
+
+```{r, fig.cap = "Size factors from deconvolution, plotted against library sizes for all cells in each sample. Axes are shown on a log-scale.", results=FALSE}
+xlim <- c(0.1, max(sce.2.filtered$sum) / 1e3)
+ylim <- range(sizeFactors(sce.2.filtered))
+par(mfrow = c(2, 3))
+lapply(levels(factor(sce.2.filtered$Sample)), function(s) {
+  sce <- sce.2.filtered[, sce.2.filtered$Sample == s]
+  plot(
+    x = sce$sum / 1e3,
+    y = sizeFactors(sce),
+    log = "xy",
+    xlab = "Library size (thousands)",
+    ylab = "Size factor",
+    xlim = xlim,
+    ylim = ylim,
+    main = s,
+    pch = 16,
+    cex = 0.5)
+})
+```
+
+We compute normalised expression counts for each cell using the size factors.
+
+```{r}
+sce.2.filtered <- logNormCounts(sce.2.filtered, BPPARAM=BiocParallel::MulticoreParam(32))
+assayNames(sce.2.filtered)
+```
+
+## Feature selection
+
+We fit a trend to the variance with respect to abundance across all genes and then decompose the estimated variation into ‘technical’ and ‘biological’ components. The fitted value of the trend at any given gene’s abundance represents an estimate of its uninteresting variation (plus a low level level of “uninteresting” biological variation), which we call the technical component. To account for sample-specific variation, we perform this trend fitting and variance decomposition separately for each sample and expect there to be only minor differences between trends. We retain the top 1000 highly variable genes for downstream analysis. This is an arbitrary number and does not matter much here as feature selection will be performed again after integration.
+
+```{r,eval=FALSE}
+dec.2 <- modelGeneVar(sce.2.filtered, block = sce.2.filtered$Sample, BPPARAM=BiocParallel::MulticoreParam(32))
+chosen.hvgs.2 <- getTopHVGs(dec.2, n=1000)
+saveRDS(dec.2, "output/hvgs_batch2_no_LONZA.RDS")
+```
+
+```{r,fig.cap="Variance in the data set as a function of the mean after blocking on sample. Each plot represents the results for a single sample. Each point represents a gene while the blue line represents the trend fitted to all genes."}
+par(mfrow=c(2,2))
+dec.2 <- readRDS("output/hvgs_batch2_no_LONZA.RDS")
+blocked.stats <- dec.2$per.block
+for (i in colnames(blocked.stats)) {
+    current <- blocked.stats[[i]]
+    plot(current$mean, current$total, main=i, pch=16, cex=0.5,
+        xlab="Mean of log-expression", ylab="Variance of log-expression")
+    curfit <- metadata(current)
+    curve(curfit$trend(x), col='dodgerblue', add=TRUE, lwd=2)
+}
+```
+
+## Dimensionality reduction
+
+We perform PCA on the log-normalized expression values of the chosen HVGs and visualise the dataset in a UMAP plot.
+ 
+```{r,eval=FALSE}
+set.seed(101)
+sce.2.filtered <- fixedPCA(sce.2.filtered, subset.row = chosen.hvgs.2, rank = 50, BPPARAM = BiocParallel::MulticoreParam(32))
+
+set.seed(231832)
+sce.2.filtered <- runUMAP(sce.2.filtered, dimred = "PCA", BPPARAM = BiocParallel::MulticoreParam(32))
+```
+
+```{r, fig.cap="UMAP plot of the dataset. Each point represents a cell and is coloured by sample with each panel highlighting cells from a particular sample.", fig.height=16, fig.width=16}
+umap_df <- makePerCellDF(sce.2.filtered)
+bg <- dplyr::select(umap_df, -Sample)
+ggplot(aes(x = UMAP.1, y = UMAP.2), data = umap_df) +
+  geom_point(data = bg, colour = scales::alpha("grey", 0.5), size = 0.125) +
+  geom_point(aes(colour = Sample), alpha = 1, size = 0.25) +
+  theme_light() + 
+  theme(strip.text.x = element_text(size = 12)) +
+  xlab("Dimension 1") +
+  ylab("Dimension 2") +
+  facet_wrap(~ Sample, ncol = 4) +
+  guides(colour = "none")
+```
+
+```{r, include=FALSE, eval=FALSE}
+saveRDS(sce.2.filtered, "output/sce_batch2_no_LONZA_processed.RDS")
+```
+
+# Batch 3
+
+A cell that is an outlier for any of these metrics is considered to be of low quality and discarded. This is captured in the `discard` column, which can be used for later filtering.
+
+```{r}
+is.mito <- rownames(sce.3) %in% mito_set
+sce.3 <- addPerCellQCMetrics(sce.3, subsets=list(Mito=is.mito))
+qc.stats.3 <- perCellQCFilters(sce.3, sub.fields="subsets_Mito_percent") 
+colData(sce.3) <- cbind(colData(sce.3), qc.stats.3)
+colSums(as.matrix(qc.stats.3))
+summary(qc.stats.3$discard)
+```
+
+## Diagnostic plots
+
+```{r, fig.cap = "Distribution of QC metrics for each sample. Each point represents a cell and is colored according to whether it was discarded, respectively.", fig.height=8}
+gridExtra::grid.arrange(
+  plotColData(sce.3, x="Sample", y="sum", colour_by="discard", other_fields="Sample") + scale_y_log10() + ggtitle("Total count") + theme(axis.text.x = element_text(angle=45, hjust=1)),
+  plotColData(sce.3, x="Sample", y="detected", colour_by="discard", other_fields="Sample") + scale_y_log10() + ggtitle("Detected features") + theme(axis.text.x = element_text(angle=45, hjust=1)),
+  plotColData(sce.3, x="Sample", y="subsets_Mito_percent", colour_by="discard", other_fields="Sample") + ggtitle("Mito percent") + theme(axis.text.x = element_text(angle=45, hjust=1)),
+  ncol=1
+)
+```
+
+It is also valuable to examine how the other QC metrics behave with respect to each other. Generally, they will be in rough agreement, i.e. cells with low total counts will also have low numbers of expressed features and mitochondrial proportions. This is also to confirm that there are no high-quality cells with both large total counts and large mitochondrial counts that happen to be highly metabolically active (e.g., hepatocytes). Clear discrepancies may correspond to technical differences between batches of cells or genuine biological differences in RNA content.
+
+```{r, fig.cap="Behaviour of each QC metric compared to the total number of expressed features. Each point represents a cell in the dataset."}
+gridExtra::grid.arrange(
+  plotColData(sce.3, x="detected",y="sum",colour_by="discard") + 
+    xlab("Number of expressed genes") + 
+    ylab("Library size"), 
+  plotColData(sce.3, x="sum",y="subsets_Mito_percent",colour_by="discard") +
+    xlab("Library size") + 
+    ylab("Mitochondrial proportion (%)"), ncol=2)
+```
+
+## Removing low-quality cells
+
+Once low-quality cells have been identified, we can choose to either remove them or mark them. Removal is the most straightforward option. We subset the `SingleCellExperiment` object for downstream analysis. Once the initial analysis is done, and if there are any concerns about discarded cell types, a more thorough re-analysis can be performed where the low-quality cells are only marked.
+
+```{r}
+sce.3.filtered <- sce.3[,!qc.stats.3$discard]
+```
+
+## Checking for removal of biologically relevant subpopulations
+
+We can diagnose cell type loss by looking for systematic differences in gene expression between the discarded and retained cells. If the discarded pool is enriched for a certain cell type, we should observe increased expression of the corresponding marker genes.
+
+```{r}
+lost <- calculateAverage(counts(sce.3)[, qc.stats.3$discard])
+kept <- calculateAverage(counts(sce.3.filtered))
+
+logged <- edgeR::cpm(cbind(lost, kept), log = TRUE, prior.count = 2)
+logFC <- logged[, 1] - logged[, 2]
+abundance <- rowMeans(logged)
+
+is_mito <- rownames(sce.3) %in% mito_set
+```
+
+The systematically upregulated genes are mitochondrial transcripts (blue). This suggests that the QC step did not inadvertently filter out an entire biologically relevant subpopulation.
+
+```{r, fig.cap="Log-fold change in expression in the discarded cells compared to the retained cells. Each point represents a gene with mitochondrial transcripts in blue. Dashed red lines indicate |logFC|=1"}
+plot(
+  abundance,
+  logFC,
+  xlab = "Average count",
+  ylab = "Log-FC (lost/kept)",
+  pch = 16)
+points(
+  abundance[is_mito],
+  logFC[is_mito],
+  col = "dodgerblue",
+  pch = 16,
+  cex = 1)
+abline(h = c(-1, 1), col = "red", lty = 2)
+```
+
+## Normalisation by deconvolution
+
+We use scaling normalisation, where all counts for each cell are divided by a cell-specific scaling factor, often called a "size factor". The size factor for each cell represents the estimate of the relative bias in that cell, so division of its counts by its size factor should remove that bias. The resulting "normalized expression values" can then be used for downstream analyses such as clustering and dimensionality reduction.
+
+We pool counts from many cells to increase the size of the counts for accurate size factor estimation. Pool-based size factors are then "deconvolved" into cell-based factors for normalization of each cell's expression profile, performed using the `scran::calculateSumFactors()`. We check that the size factors are roughly aligned with the total library sizes, indicating that they are capturing similar technical biases in sequencing depth and capture efficiency. Deviations from the diagonal correspond to composition biases due to differential expression between cell sub-populations.
+
+
+```{r,eval=FALSE}
+set.seed(100)
+clust.3 <- quickCluster(sce.3.filtered, BPPARAM=BiocParallel::MulticoreParam(32))
+sce.3.filtered$quick.clust <- clust.3
+sce.3.filtered <- computeSumFactors(sce.3.filtered, cluster=clust.3, BPPARAM=BiocParallel::MulticoreParam(32))
+```
+
+```{r}
+sce.3.filtered <- readRDS("output/sce_batch3_no_LONZA_processed.RDS")
+summary(sizeFactors(sce.3.filtered))
+```
+
+
+```{r, fig.cap = "Size factors from deconvolution, plotted against library sizes for all cells in each sample. Axes are shown on a log-scale.", results=FALSE}
+xlim <- c(0.1, max(sce.3.filtered$sum) / 1e3)
+ylim <- range(sizeFactors(sce.3.filtered))
+par(mfrow = c(2, 3))
+lapply(levels(factor(sce.3.filtered$Sample)), function(s) {
+  sce <- sce.3.filtered[, sce.3.filtered$Sample == s]
+  plot(
+    x = sce$sum / 1e3,
+    y = sizeFactors(sce),
+    log = "xy",
+    xlab = "Library size (thousands)",
+    ylab = "Size factor",
+    xlim = xlim,
+    ylim = ylim,
+    main = s,
+    pch = 16,
+    cex = 0.5)
+})
+```
+
+We compute normalised expression counts for each cell using the size factors.
+
+```{r}
+sce.3.filtered <- logNormCounts(sce.3.filtered, BPPARAM=BiocParallel::MulticoreParam(32))
+assayNames(sce.3.filtered)
+```
+
+## Feature selection
+
+We fit a trend to the variance with respect to abundance across all genes and then decompose the estimated variation into ‘technical’ and ‘biological’ components. The fitted value of the trend at any given gene’s abundance represents an estimate of its uninteresting variation (plus a low level level of “uninteresting” biological variation), which we call the technical component. To account for sample-specific variation, we perform this trend fitting and variance decomposition separately for each sample and expect there to be only minor differences between trends. We retain the top 1000 highly variable genes for downstream analysis. This is an arbitrary number and does not matter much here as feature selection will be performed again after integration.
+
+```{r,eval=FALSE}
+dec.3 <- modelGeneVar(sce.3.filtered, block = sce.3.filtered$Sample, BPPARAM=BiocParallel::MulticoreParam(32))
+chosen.hvgs.3 <- getTopHVGs(dec.3, n=1000)
+saveRDS(dec.3, "output/hvgs_batch3_no_LONZA.RDS")
+```
+
+```{r,fig.cap="Variance in the data set as a function of the mean after blocking on sample. Each plot represents the results for a single sample. Each point represents a gene while the blue line represents the trend fitted to all genes."}
+par(mfrow=c(2,2))
+dec.3 <- readRDS("output/hvgs_batch3_no_LONZA.RDS")
+blocked.stats <- dec.3$per.block
+for (i in colnames(blocked.stats)) {
+    current <- blocked.stats[[i]]
+    plot(current$mean, current$total, main=i, pch=16, cex=0.5,
+        xlab="Mean of log-expression", ylab="Variance of log-expression")
+    curfit <- metadata(current)
+    curve(curfit$trend(x), col='dodgerblue', add=TRUE, lwd=2)
+}
+```
+
+## Dimensionality reduction
+
+We perform PCA on the log-normalized expression values of the chosen HVGs and visualise the dataset in a UMAP plot.
+ 
+```{r,eval=FALSE}
+set.seed(101)
+sce.3.filtered <- fixedPCA(sce.3.filtered, subset.row = chosen.hvgs.3, rank = 50, BPPARAM = BiocParallel::MulticoreParam(16))
+
+set.seed(231832)
+sce.3.filtered <- runUMAP(sce.3.filtered, dimred = "PCA", BPPARAM = BiocParallel::MulticoreParam(32))
+```
+
+```{r, fig.cap="UMAP plot of the dataset. Each point represents a cell and is coloured by sample with each panel highlighting cells from a particular sample.", fig.height=16, fig.width=16}
+umap_df <- makePerCellDF(sce.3.filtered)
+bg <- dplyr::select(umap_df, -Sample)
+ggplot(aes(x = UMAP.1, y = UMAP.2), data = umap_df) +
+  geom_point(data = bg, colour = scales::alpha("grey", 0.5), size = 0.125) +
+  geom_point(aes(colour = Sample), alpha = 1, size = 0.25) +
+  theme_light() + 
+  theme(strip.text.x = element_text(size = 12)) +
+  xlab("Dimension 1") +
+  ylab("Dimension 2") +
+  facet_wrap(~ Sample, ncol = 4) +
+  guides(colour = "none")
+```
+
+```{r, include=FALSE, eval=FALSE}
+saveRDS(sce.3.filtered, "output/sce_batch3_no_LONZA_processed.RDS")
+```
+
+
+# Batch 4
+
+A cell that is an outlier for any of these metrics is considered to be of low quality and discarded. This is captured in the `discard` column, which can be used for later filtering.
+
+```{r}
+is.mito <- rownames(sce.4) %in% mito_set
+sce.4 <- addPerCellQCMetrics(sce.4, subsets=list(Mito=is.mito))
+qc.stats.4 <- perCellQCFilters(sce.4, sub.fields="subsets_Mito_percent") 
+colData(sce.4) <- cbind(colData(sce.4), qc.stats.4)
+colSums(as.matrix(qc.stats.4))
+summary(qc.stats.4$discard)
+```
+
+## Diagnostic plots
+
+```{r, fig.cap = "Distribution of QC metrics for each sample. Each point represents a cell and is colored according to whether it was discarded, respectively.", fig.height=8}
+gridExtra::grid.arrange(
+  plotColData(sce.4, x="Sample", y="sum", colour_by="discard", other_fields="Sample") + scale_y_log10() + ggtitle("Total count") + theme(axis.text.x = element_text(angle=45, hjust=1)),
+  plotColData(sce.4, x="Sample", y="detected", colour_by="discard", other_fields="Sample") + scale_y_log10() + ggtitle("Detected features") + theme(axis.text.x = element_text(angle=45, hjust=1)),
+  plotColData(sce.4, x="Sample", y="subsets_Mito_percent", colour_by="discard", other_fields="Sample") + ggtitle("Mito percent") + theme(axis.text.x = element_text(angle=45, hjust=1)),
+  ncol=1
+)
+```
+
+It is also valuable to examine how the other QC metrics behave with respect to each other. Generally, they will be in rough agreement, i.e. cells with low total counts will also have low numbers of expressed features and mitochondrial proportions. This is also to confirm that there are no high-quality cells with both large total counts and large mitochondrial counts that happen to be highly metabolically active (e.g., hepatocytes). Clear discrepancies may correspond to technical differences between batches of cells or genuine biological differences in RNA content.
+
+```{r, fig.cap="Behaviour of each QC metric compared to the total number of expressed features. Each point represents a cell in the dataset."}
+gridExtra::grid.arrange(
+  plotColData(sce.4, x="detected",y="sum",colour_by="discard") + 
+    xlab("Number of expressed genes") + 
+    ylab("Library size"), 
+  plotColData(sce.4, x="sum",y="subsets_Mito_percent",colour_by="discard") +
+    xlab("Library size") + 
+    ylab("Mitochondrial proportion (%)"), ncol=2)
+```
+
+## Removing low-quality cells
+
+Once low-quality cells have been identified, we can choose to either remove them or mark them. Removal is the most straightforward option. We subset the `SingleCellExperiment` object for downstream analysis. Once the initial analysis is done, and if there are any concerns about discarded cell types, a more thorough re-analysis can be performed where the low-quality cells are only marked.
+
+```{r}
+sce.4.filtered <- sce.4[,!qc.stats.4$discard]
+```
+
+## Checking for removal of biologically relevant subpopulations
+
+We can diagnose cell type loss by looking for systematic differences in gene expression between the discarded and retained cells. If the discarded pool is enriched for a certain cell type, we should observe increased expression of the corresponding marker genes.
+
+```{r}
+lost <- calculateAverage(counts(sce.4)[, qc.stats.4$discard])
+kept <- calculateAverage(counts(sce.4.filtered))
+
+logged <- edgeR::cpm(cbind(lost, kept), log = TRUE, prior.count = 2)
+logFC <- logged[, 1] - logged[, 2]
+abundance <- rowMeans(logged)
+
+is_mito <- rownames(sce.4) %in% mito_set
+```
+
+The systematically upregulated genes are mitochondrial transcripts (blue). This suggests that the QC step did not inadvertently filter out an entire biologically relevant subpopulation.
+
+```{r, fig.cap="Log-fold change in expression in the discarded cells compared to the retained cells. Each point represents a gene with mitochondrial transcripts in blue. Dashed red lines indicate |logFC|=1"}
+plot(
+  abundance,
+  logFC,
+  xlab = "Average count",
+  ylab = "Log-FC (lost/kept)",
+  pch = 16)
+points(
+  abundance[is_mito],
+  logFC[is_mito],
+  col = "dodgerblue",
+  pch = 16,
+  cex = 1)
+abline(h = c(-1, 1), col = "red", lty = 2)
+```
+
+## Normalisation by deconvolution
+
+We use scaling normalisation, where all counts for each cell are divided by a cell-specific scaling factor, often called a "size factor". The size factor for each cell represents the estimate of the relative bias in that cell, so division of its counts by its size factor should remove that bias. The resulting "normalized expression values" can then be used for downstream analyses such as clustering and dimensionality reduction.
+
+We pool counts from many cells to increase the size of the counts for accurate size factor estimation. Pool-based size factors are then "deconvolved" into cell-based factors for normalization of each cell's expression profile, performed using the `scran::calculateSumFactors()`. We check that the size factors are roughly aligned with the total library sizes, indicating that they are capturing similar technical biases in sequencing depth and capture efficiency. Deviations from the diagonal correspond to composition biases due to differential expression between cell sub-populations.
+
+
+```{r,eval=FALSE}
+set.seed(100)
+clust.4 <- quickCluster(sce.4.filtered, BPPARAM=BiocParallel::MulticoreParam(32))
+sce.4.filtered$quick.clust <- clust.4
+sce.4.filtered <- computeSumFactors(sce.4.filtered, cluster=clust.4, BPPARAM=BiocParallel::MulticoreParam(32))
+```
+
+```{r}
+sce.4.filtered <- readRDS("output/sce_batch4_no_LONZA_processed.RDS")
+```
+
+
+```{r, fig.cap = "Size factors from deconvolution, plotted against library sizes for all cells in each sample. Axes are shown on a log-scale.", results=FALSE}
+xlim <- c(0.1, max(sce.4.filtered$sum) / 1e3)
+ylim <- range(sizeFactors(sce.4.filtered))
+par(mfrow = c(2, 3))
+lapply(levels(factor(sce.4.filtered$Sample)), function(s) {
+  sce <- sce.4.filtered[, sce.4.filtered$Sample == s]
+  plot(
+    x = sce$sum / 1e3,
+    y = sizeFactors(sce),
+    log = "xy",
+    xlab = "Library size (thousands)",
+    ylab = "Size factor",
+    xlim = xlim,
+    ylim = ylim,
+    main = s,
+    pch = 16,
+    cex = 0.5)
+})
+```
+
+We compute normalised expression counts for each cell using the size factors.
+
+```{r}
+sce.4.filtered <- logNormCounts(sce.4.filtered, BPPARAM=BiocParallel::MulticoreParam(32))
+assayNames(sce.4.filtered)
+```
+
+## Feature selection
+
+We fit a trend to the variance with respect to abundance across all genes and then decompose the estimated variation into ‘technical’ and ‘biological’ components. The fitted value of the trend at any given gene’s abundance represents an estimate of its uninteresting variation (plus a low level level of “uninteresting” biological variation), which we call the technical component. To account for sample-specific variation, we perform this trend fitting and variance decomposition separately for each sample and expect there to be only minor differences between trends. We retain the top 1000 highly variable genes for downstream analysis. This is an arbitrary number and does not matter much here as feature selection will be performed again after integration.
+
+```{r,eval=FALSE}
+dec.4 <- modelGeneVar(sce.4.filtered, block = sce.4.filtered$Sample, BPPARAM=BiocParallel::MulticoreParam(32))
+chosen.hvgs.4 <- getTopHVGs(dec.4, n=1000)
+saveRDS(dec.4, "output/hvgs_batch4_no_LONZA.RDS")
+```
+
+```{r,fig.cap="Variance in the data set as a function of the mean after blocking on sample. Each plot represents the results for a single sample. Each point represents a gene while the blue line represents the trend fitted to all genes."}
+par(mfrow=c(2,2))
+dec.4 <- readRDS("output/hvgs_batch4_no_LONZA.RDS")
+blocked.stats <- dec.4$per.block
+for (i in colnames(blocked.stats)) {
+    current <- blocked.stats[[i]]
+    plot(current$mean, current$total, main=i, pch=16, cex=0.5,
+        xlab="Mean of log-expression", ylab="Variance of log-expression")
+    curfit <- metadata(current)
+    curve(curfit$trend(x), col='dodgerblue', add=TRUE, lwd=2)
+}
+```
+
+## Dimensionality reduction
+
+We perform PCA on the log-normalized expression values of the chosen HVGs and visualise the dataset in a UMAP plot.
+ 
+```{r,eval=FALSE}
+set.seed(101)
+sce.4.filtered <- fixedPCA(sce.4.filtered, subset.row = chosen.hvgs.4, rank = 50, BPPARAM = BiocParallel::MulticoreParam(32))
+
+set.seed(231832)
+sce.4.filtered <- runUMAP(sce.4.filtered, dimred = "PCA", BPPARAM = BiocParallel::MulticoreParam(32))
+```
+
+```{r, fig.cap="UMAP plot of the dataset. Each point represents a cell and is coloured by sample with each panel highlighting cells from a particular sample.", fig.height=16, fig.width=16}
+umap_df <- makePerCellDF(sce.4.filtered)
+bg <- dplyr::select(umap_df, -Sample)
+ggplot(aes(x = UMAP.1, y = UMAP.2), data = umap_df) +
+  geom_point(data = bg, colour = scales::alpha("grey", 0.5), size = 0.125) +
+  geom_point(aes(colour = Sample), alpha = 1, size = 0.25) +
+  theme_light() + 
+  theme(strip.text.x = element_text(size = 12)) +
+  xlab("Dimension 1") +
+  ylab("Dimension 2") +
+  facet_wrap(~ Sample, ncol = 4) +
+  guides(colour = "none")
+```
+
+```{r, include=FALSE, eval=FALSE}
+saveRDS(sce.4.filtered, "output/sce_batch4_no_LONZA_processed.RDS")
+```
+
