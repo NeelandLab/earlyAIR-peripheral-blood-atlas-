@@ -24,7 +24,7 @@ scRNA-seq data available at CELLxGENE: [To add link when available]
 04-T_NK_cells.Rmd
 
 ### Downstream
-05-downstream_all_celltypes.Rmd
+05-downstream_broad_celltypes.Rmd
 
 ### Olink proteomics
 olink.Rmd
